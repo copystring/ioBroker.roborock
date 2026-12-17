@@ -2,8 +2,13 @@ import { promisify } from "node:util";
 import { gunzip } from "node:zlib";
 import { MapManager } from "../../../map/MapManager";
 import type { FeatureDependencies } from "../../baseDeviceFeatures";
+import { normalizeStatusResponse } from "../../statusResponse";
 
 const gunzipAsync = promisify(gunzip);
+
+export function unwrapMapResponse(response: unknown): unknown {
+	return response && typeof response === "object" && "version" in response && "data" in response ? response.data : response;
+}
 
 export class V1MapService {
 	public mapManager: MapManager;
@@ -16,6 +21,10 @@ export class V1MapService {
 		return this.currentMapIndex;
 	}
 	private multiMaps: any[] = [];
+	private backupInProgress = false;
+	private manualBackupsEnabled = false;
+	private hasMapList = false;
+	private readonly publishedBackups = new Map<number, number>();
 	private lastMapStatus: number = -1;
 	public get currentStatus(): number {
 		return this.lastMapStatus;
@@ -31,6 +40,16 @@ export class V1MapService {
 	) {
 		this.adapter = deps.adapter;
 		this.mapManager = new MapManager(this.adapter);
+	}
+
+	public async refreshAfterCloudRestore(): Promise<void> {
+		// Both caches can supply old room names if the fresh lookups fail.
+		this.mappedRooms = null;
+		this.multiMaps = [];
+		this.hasMapList = false;
+		await this.updateMultiMapsList();
+		await this.updateRoomMapping();
+		await this.updateMap();
 	}
 
 	public async updateMap(): Promise<void> {
@@ -196,7 +215,7 @@ export class V1MapService {
 		try {
 			let rawResult: any = null;
 			for (let i = 0; i < 3; i++) {
-				rawResult = await this.deps.adapter.requestsHandler.sendRequest(this.duid, "get_room_mapping", []);
+				rawResult = unwrapMapResponse(await this.deps.adapter.requestsHandler.sendRequest(this.duid, "get_room_mapping", []));
 
 				const hasMapInfo = rawResult && typeof rawResult === "object" &&
 					((Array.isArray(rawResult) && rawResult[0] && (rawResult[0] as any).map_info) || (rawResult as any).map_info);
@@ -258,18 +277,119 @@ export class V1MapService {
 		return false;
 	}
 
+	public async runMapBackup(method: "manual_bak_map" | "recover_multi_map"): Promise<void> {
+		if (this.backupInProgress) throw new Error("Map backup or restore already in progress");
+		this.backupInProgress = true;
+		try {
+			await this.performMapBackup(method);
+		} finally {
+			this.backupInProgress = false;
+		}
+	}
+
+	private async performMapBackup(method: "manual_bak_map" | "recover_multi_map"): Promise<void> {
+		const shown = new Map(this.publishedBackups);
+		const snapshot = await this.refreshMaps();
+		if (!snapshot) throw new Error("Cannot verify saved maps");
+		const { maps, capacity } = snapshot;
+		if (capacity !== undefined && capacity !== 1) throw new Error("Unsupported manual backup capacity");
+		const { raw, flag, map } = await this.activeBackupMap(maps);
+		const requests = this.adapter.requestsHandler;
+		// The original RPC has no backup selector. Never guess which entry would be overwritten or restored.
+		if (map.bak_maps?.length > 1) throw new Error("Found multiple backups for active map");
+		if (method === "recover_multi_map" && !V1MapService.backupTime(map)) {
+			throw new Error("No manual backup for active map");
+		}
+		if (method === "recover_multi_map" && this.manualBackupsEnabled && shown.get(flag) !== V1MapService.backupTime(map)) {
+			throw new Error("Manual backup changed; verify the new timestamp before restoring");
+		}
+		const result = unwrapMapResponse(await requests.sendRequest(this.duid, method, { map_flag: flag }, { priority: 1, retries: 0 }));
+		if (!Array.isArray(result) || result[0] !== "ok") throw new Error(`${method}: unconfirmed response; check map before retrying`);
+		if (!await this.updateMultiMapsList()) throw new Error(`${method} acknowledged but map list refresh failed`);
+		if (method === "recover_multi_map") {
+			this.updateCurrentMapIndex(raw);
+			this.mappedRooms = null;
+			await this.updateRoomMapping();
+			await this.updateMap();
+		}
+	}
+
+	public async activeBackupMap(maps: any[]): Promise<{ raw: number; flag: number; map: any; migration: unknown }> {
+		// Use one fresh status snapshot, never a cached floor or a backup entry's ID.
+		const requests = this.adapter.requestsHandler;
+		const status = normalizeStatusResponse(await requests.sendRequest(this.duid, "get_prop", ["get_status"]), "state");
+		// Only idle, charging or fully charged; paused jobs can still be active.
+		if (status.in_fresh_state !== 1 || (status.state !== 3 && status.state !== 8 && status.state !== 100) || (status.in_cleaning ?? 0) !== 0) {
+			throw new Error("Robot is not idle");
+		}
+		const raw = status.map_status;
+		if (typeof raw !== "number" || !Number.isInteger(raw) || raw < 0 || raw >= 250) {
+			throw new Error("Active map unknown or positioning");
+		}
+		const flag = raw >> 2;
+		const matches = maps.filter(map => map.mapFlag === flag);
+		if (matches.length !== 1) throw new Error("Cannot identify active map");
+		return { raw, flag, map: matches[0], migration: status.back_up_migration };
+	}
+
+	public static backupTime(map: { bak_maps?: { add_time?: number }[] }): number {
+		const seconds = Array.isArray(map.bak_maps) ? map.bak_maps[0]?.add_time : undefined;
+		return typeof seconds === "number" && seconds > 0 && Number.isSafeInteger(seconds * 1000) ? seconds * 1000 : 0;
+	}
+
+	public async enableManualBackups(): Promise<void> {
+		this.manualBackupsEnabled = true;
+		// The initial floor list is loaded before app_get_init_status.
+		if (this.hasMapList) await this.clearRemovedBackups(this.multiMaps);
+		for (const map of this.multiMaps) await this.publishBackupTime(map, map.name || `Map ${map.mapFlag}`);
+	}
+
+	private async clearRemovedBackups(maps: { mapFlag: number }[]): Promise<void> {
+		if (!maps.every(map => Number.isSafeInteger(map?.mapFlag) && map.mapFlag >= 0)) return;
+		const active = new Set(maps.map(map => map.mapFlag));
+		const base = `Devices.${this.duid}.mapBackups.manual.maps`;
+		const existing = await this.adapter.getStatesAsync(`${base}.*.add_time`);
+		const known = new Set(this.publishedBackups.keys());
+		for (const path of Object.keys(existing ?? {})) {
+			const id = path.split(".").at(-2);
+			if (id && /^\d+$/.test(id)) known.add(Number(id));
+		}
+		for (const flag of known) {
+			if (active.has(flag)) continue;
+			this.publishedBackups.delete(flag);
+			await this.adapter.setStateChanged(`${base}.${flag}.add_time`, { val: 0, ack: true });
+		}
+	}
+
+	private async publishBackupTime(map: { mapFlag: number; bak_maps?: { add_time?: number }[] }, name: string): Promise<void> {
+		if (!this.manualBackupsEnabled || !Number.isSafeInteger(map.mapFlag) || map.mapFlag < 0) return;
+		const folder = `Devices.${this.duid}.mapBackups.manual.maps`;
+		const parent = `${folder}.${map.mapFlag}`;
+		const id = `${parent}.add_time`;
+		await this.deps.ensureFolder(folder);
+		await this.deps.ensureFolder(parent);
+		await this.adapter.extendObject(parent, { common: { name } });
+		await this.deps.ensureState(id, {
+			name: this.adapter.translations.map_backup_time || "Map backup time", type: "number", role: "value.time", write: false
+		});
+		const time = V1MapService.backupTime(map);
+		await this.adapter.setStateChanged(id, { val: time, ack: true });
+		this.publishedBackups.set(map.mapFlag, time);
+	}
+
 	public async updateMultiMapsList(): Promise<any[] | null> {
+		return (await this.refreshMaps())?.maps ?? null;
+	}
+
+	private async refreshMaps(): Promise<{ maps: any[]; capacity?: number } | null> {
 		try {
 			// Cast result to any[] as we expect an array response
-			const result: any[] = await this.deps.adapter.requestsHandler.sendRequest(this.duid, "get_multi_maps_list", []) as any[];
-			let mapInfo: any[] = [];
-
-			if (Array.isArray(result) && result[0] && result[0].map_info) {
-				mapInfo = result[0].map_info;
-			} else if (typeof result === "object" && (result as any).map_info) {
-				mapInfo = (result as any).map_info;
-			}
-
+			const result = unwrapMapResponse(await this.deps.adapter.requestsHandler.sendRequest(this.duid, "get_multi_maps_list", [])) as any[];
+			const payload = Array.isArray(result) ? result[0] : result;
+			if (!Array.isArray(payload?.map_info)) return null;
+			const mapInfo = payload.map_info;
+			if (this.manualBackupsEnabled) await this.clearRemovedBackups(mapInfo);
+			this.hasMapList = true;
 			this.multiMaps = mapInfo;
 
 			if (mapInfo.length > 0) {
@@ -307,6 +427,7 @@ export class V1MapService {
 
 					await this.deps.ensureState(`Devices.${this.duid}.floors.${mapFlag}.add_time`, { name: "Created At", type: "string", write: false });
 					await this.adapter.setStateChanged(`Devices.${this.duid}.floors.${mapFlag}.add_time`, { val: formattedTime, ack: true });
+					await this.publishBackupTime(map, name);
 
 					// Legacy: Also keep local load button (optional but useful)
 					await this.deps.ensureState(`Devices.${this.duid}.floors.${mapFlag}.load`, { name: "Load Map", type: "boolean", role: "button", write: true, def: false });
@@ -324,7 +445,7 @@ export class V1MapService {
 					});
 				}
 
-				return mapInfo;
+				return { maps: mapInfo, capacity: (Array.isArray(result) ? result[0] : result).max_bak_map };
 			}
 			return null;
 		} catch (e: any) {

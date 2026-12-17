@@ -279,6 +279,7 @@ export class Roborock extends utils.Adapter {
 			async () => {
 				const folders = [...this.deviceFeatureHandlers.values()].flatMap(handler => handler.getCommandFolders());
 				const patterns = new Set([...folders.map(folder => `Devices.*.${folder}.*`),
+					"Devices.*.mapBackups.manual.*", "Devices.*.mapBackups.history.*", "Devices.*.mapBackups.cloud.*",
 					"Devices.*.resetConsumables.*", "Devices.*.programs.*", "Devices.*.floors.*.load", "Devices.*.deviceStatus.state",
 					"Devices.*.deviceStatus.status", "loginCode"]);
 				for (const pattern of patterns) {
@@ -1521,8 +1522,10 @@ export class Roborock extends utils.Adapter {
 		if (idParts.length < 6) return;
 
 		const duid = idParts[3];
-		const folder = idParts[4];
-		const command = idParts[5];
+		const backup = idParts[4] === "mapBackups";
+		if (backup && (idParts.length !== 7 || !["manual", "history", "cloud"].includes(idParts[5]))) return;
+		const folder = backup ? `mapBackups.${idParts[5]}` : idParts[4];
+		const command = backup ? idParts[6] : idParts[5];
 
 		// Special handling for floors (deeply nested: Devices.duid.floors.mapFlag.load)
 		if (folder === "floors" && idParts.length >= 7) {
@@ -1544,6 +1547,11 @@ export class Roborock extends utils.Adapter {
 		}
 
 		try {
+			// A local selection is not a device command. Only the restore button sends an RPC.
+			if (folder === "mapBackups.history" && command === "selectedId") {
+				if ("selectMapHistory" in handler && typeof handler.selectMapHistory === "function") await handler.selectMapHistory(state.val);
+				return;
+			}
 			await this.handleCommand(duid, folder, command, state, handler, id);
 		} catch (e: unknown) {
 			this.catchError(e, `onStateChange (${command})`, duid);
