@@ -2,6 +2,15 @@ import { describe, expect, it, vi } from "vitest";
 import { messageParser } from "./messageParser";
 import { RoborockRequest, requestsHandler } from "./requestsHandler";
 
+it("keeps local device information out of init status logs", () => {
+	const req = { method: "app_get_init_status", resolve: vi.fn() };
+	const adapter = { instance: 0, pendingRequests: new Map([[1, req]]), setTimeout: vi.fn(), setInterval: vi.fn(), rLog: vi.fn() };
+	const handler = new requestsHandler(adapter as any);
+	handler.resolvePendingRequest(1, [{ local_info: { location: "private-location" } }], 4);
+	expect(adapter.rLog).toHaveBeenCalled();
+	expect(JSON.stringify(adapter.rLog.mock.calls)).not.toContain("private-location");
+});
+
 describe("A01 request transport", () => {
 	const makeRequest = (sendMessage: ReturnType<typeof vi.fn>) => {
 		const adapter = {
