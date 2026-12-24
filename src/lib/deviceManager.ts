@@ -242,6 +242,7 @@ export class DeviceManager {
 	// Track previous state
 	private lastStateCode = new Map<string, number>();
 	private skipPollUntilNextHomeData = new Set<string>(); // cleared each slow tick
+	private requestedPolls = new Set<string>(); // devices that reported a new state themselves
 
 	/**
 	 * Get current state code. V1 uses deviceStatus.state, B01 uses deviceStatus.status.
@@ -279,6 +280,14 @@ export class DeviceManager {
 	/** Parked/docked: fetch history only then (cloud has new record). 4 = docked, 8 = Charging, 100 = Fully Charged. */
 	private isParkedState(stateCode: number): boolean {
 		return isB01ParkedState(stateCode);
+	}
+
+	/**
+	 * Polls the device on the next tick instead of the next slow tick. Called when the device
+	 * reports a state by itself, so that a start from the dock is noticed at once.
+	 */
+	public requestPollOnStateChange(duid: string, stateCode: number): void {
+		if (this.lastStateCode.get(duid) !== stateCode) this.requestedPolls.add(duid);
 	}
 
 	/** Starts polling. updateInterval (UI) drives everything except TCP; TCP keepalive is fixed 30s. */
@@ -327,7 +336,7 @@ export class DeviceManager {
 				const lastState = this.lastStateCode.get(duid) || 0;
 				const isActive = this.isActiveState(lastState);
 				const isFastTick = (mainUpdateCount % 2 === 0);
-				const shouldPoll = isSlowTick || (isActive && isFastTick);
+				const shouldPoll = isSlowTick || (isActive && isFastTick) || this.requestedPolls.has(duid);
 
 				if (!shouldPoll) continue;
 
@@ -343,6 +352,7 @@ export class DeviceManager {
 						continue;
 					}
 
+					this.requestedPolls.delete(duid);
 					this.pollingDevices.add(duid);
 					try {
 						switch (version) {

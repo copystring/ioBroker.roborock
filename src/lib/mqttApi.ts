@@ -439,6 +439,12 @@ export class mqtt_api {
 
 			if (!dps102 || typeof dps102 !== "object") return;
 
+			// V1 devices report a new state by themselves: { dps: { "121": <state> } }
+			const pushedState = parsed.dps?.["121"];
+			if (data.version === "1.0" && typeof pushedState === "number") {
+				this.adapter.deviceManager.requestPollOnStateChange(duid, pushedState);
+			}
+
 			const pendingRequest = this.adapter.pendingRequests.get(dps102.id);
 			if (pendingRequest) {
 				await this.resolveProtocol102Request(duid, data.protocol, dps102, pendingRequest);

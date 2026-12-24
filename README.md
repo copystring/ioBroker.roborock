@@ -99,6 +99,10 @@ The callback returns `{ result: "ok" }` only after status processing, or `{ erro
 	Placeholder for the next version (at the beginning of the line):
 	### **WORK IN PROGRESS**
 -->
+### **WORK IN PROGRESS**
+
+* (ticaki) V1 robots are polled immediately when they report a new state, instead of waiting for the next regular update.
+
 ### 0.8.0 (2026-10-11)
 
 * (copystring) Added Roborock Q7 Pro support for maps, status and consumables.
