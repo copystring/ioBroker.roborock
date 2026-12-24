@@ -94,11 +94,19 @@ sendTo("roborock.0", "refresh_status", { duid: "DEVICE_DUID" }, response => {
 
 The callback returns `{ result: "ok" }` only after status processing, or `{ error: "..." }` on failure. Concurrent requests for the same device share one refresh. V1 and Q7/B01 use their normal request/response path, with a 10-second overall refresh deadline and no automatic retries inside that deadline. Cancellation removes queued requests and aborts outstanding publishing; an ioBroker write already handed to the state database cannot be revoked. Q10 waits up to 10 seconds for newly processed numeric status after requesting DP 102; because that protocol has no request correlation ID, a fresh unsolicited status can satisfy the request too. A broker acknowledgement alone is not enough. A01 washing machines (cloud category `roborock.wm`) query operating state DP 203; A01 wet/dry cleaners (`roborock.wetdryvac`) query DP 201 via ID_QUERY 10000. A01 also waits up to 10 seconds for the newly received operating-state value to be written successfully; it does not request or guarantee a full snapshot of every device property. Like Q10, A01 has no request correlation ID, so a fresh matching push can satisfy the refresh. Other A01 categories and generic handlers without confirmed refresh support return an explicit error. Adapter shutdown cancels pending refreshes. Normal polling remains unchanged. A01 framing and DP selection follow [python-roborock's A01 implementation](https://github.com/Python-roborock/python-roborock/blob/109f433556e3c30c08eae34dbb2549f516509967/roborock/devices/rpc/a01_channel.py); this implementation has automated tests but has not been verified on physical A01 hardware.
 
+## Position of the robot
+
+For V1 robots, `Devices.<duid>.map.robotPosition` holds the position as JSON, e.g. `{"x":25100,"y":25495,"angle":-2,"mapIndex":0}`: `x` and `y` in millimetres and `angle` in degrees in the coordinates of the map (`ROBOT_POSITION` in `mapData`), `mapIndex` is the stored map (floor) they belong to. It is updated with every map.
+
 ## Changelog
 <!--
 	Placeholder for the next version (at the beginning of the line):
 	### **WORK IN PROGRESS**
 -->
+### **WORK IN PROGRESS**
+
+* (ticaki) Added the state `map.robotPosition` with position, angle and map index of V1 robots.
+
 ### 0.8.0 (2026-10-11)
 
 * (copystring) Added Roborock Q7 Pro support for maps, status and consumables.

@@ -63,6 +63,16 @@ export class V1MapService {
 		}
 	}
 
+	/** The position by itself, so that others can follow it without reading the whole map data. */
+	private async updateRobotPosition(pose?: { position?: number[]; angle?: number }): Promise<void> {
+		if (pose?.position?.length !== 2 || this.currentMapIndex < 0) return;
+
+		const id = `Devices.${this.duid}.map.robotPosition`;
+		const [x, y] = pose.position;
+		await this.deps.ensureState(id, { name: "Position of the robot on the map (mm)", type: "string", role: "json", write: false });
+		await this.adapter.setStateChangedAsync(id, { val: JSON.stringify({ x, y, angle: pose.angle, mapIndex: this.currentMapIndex }), ack: true });
+	}
+
 	private async processMapResults(mapResult: { mapBase64: string, mapBase64Clean?: string, mapData?: any } | null): Promise<void> {
 		if (!mapResult) return;
 
@@ -76,6 +86,8 @@ export class V1MapService {
 				this.adapter.rLog("MapManager", this.duid, "Debug", "1.0", undefined, `Updated current map index to ${this.currentMapIndex} from status ${this.lastMapStatus}`, "debug");
 			}
 		}
+
+		await this.updateRobotPosition(mapResult.mapData?.ROBOT_POSITION);
 
 		// Only create room states for segments that are on this map – ensures rooms are 100% assigned to this floor
 		if (mapResult.mapData && mapResult.mapData.IMAGE && mapResult.mapData.IMAGE.segments && Array.isArray(mapResult.mapData.IMAGE.segments.list)) {
