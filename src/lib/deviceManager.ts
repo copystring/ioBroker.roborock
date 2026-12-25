@@ -19,6 +19,7 @@ import "./features/washer/ZeoOneFeatures";
 
 import { Q7VacuumFeatures } from "./features/vacuum/b01/Q7VacuumFeatures";
 import { Q10VacuumFeatures } from "./features/vacuum/b01/Q10VacuumFeatures";
+import type { FramePosition } from "./frameOrder";
 function createFeaturesForModel(adapter: Roborock, duid: string, robotModel: string, productCategory: string | null, protocolVersion: string | null): BaseDeviceFeatures {
 	const dependencies: FeatureDependencies = {
 		adapter: adapter,
@@ -283,11 +284,19 @@ export class DeviceManager {
 	}
 
 	/**
-	 * Polls the device on the next tick instead of the next slow tick. Called when the device
-	 * reports a state by itself, so that a start from the dock is noticed at once.
+	 * Handles a state that the device reports by itself. A new state is polled on the next tick instead
+	 * of the next slow tick, because the push does not contain the other status values. The state itself
+	 * is written at once if the handler can tell that it is newer than the last known one.
 	 */
-	public requestPollOnStateChange(duid: string, stateCode: number): void {
+	public async handlePushedState(duid: string, stateCode: number, frame: FramePosition): Promise<void> {
+		const handler = this.deviceFeatureHandlers.get(duid);
+		const verdict = handler?.acceptPushedState?.(frame) ?? "unclear";
+		if (verdict === "stale") return;
+
 		if (this.lastStateCode.get(duid) !== stateCode) this.requestedPolls.add(duid);
+		if (verdict === "newer") {
+			await handler?.writeState(stateCode).catch((e: unknown) => this.adapter.catchError(e, "handlePushedState", duid));
+		}
 	}
 
 	/** Starts polling. updateInterval (UI) drives everything except TCP; TCP keepalive is fixed 30s. */
@@ -507,7 +516,8 @@ export class DeviceManager {
 			await handler.updateCleanSummary().catch((e: unknown) => this.adapter.catchError(e, "updateCleanSummary", duid));
 		}
 
-		this.lastStateCode.set(duid, currentState);
+		// A state pushed during the poll is newer than currentState and must stay.
+		if ((this.lastStateCode.get(duid) || 0) === lastState) this.lastStateCode.set(duid, currentState);
 	}
 
 	/**

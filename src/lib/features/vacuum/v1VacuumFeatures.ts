@@ -1,5 +1,6 @@
 import { withStatusRefreshDeadline } from "../statusRefreshDeadline";
 import { normalizeStatusResponse } from "../statusResponse";
+import { FrameOrder, type FramePosition, type FrameVerdict, type RequestObserver } from "../../frameOrder";
 import PQueue from "p-queue";
 import { BaseDeviceFeatures, DeviceModelConfig, FeatureDependencies } from "../baseDeviceFeatures";
 import { Feature } from "../features.enum";
@@ -38,6 +39,32 @@ export const DEFAULT_PROFILE: VacuumProfile = {
 	},
 };
 
+/** One get_status request: when it was sent and which frame answered it. */
+class StatusSample implements RequestObserver {
+	private stateMark?: FramePosition;
+	private statusMark?: FramePosition;
+	private frame?: FramePosition;
+
+	constructor(private readonly stateOrder: FrameOrder, private readonly statusOrder: FrameOrder) {}
+
+	public onSend(): void {
+		this.stateMark = this.stateOrder.mark();
+		this.statusMark = this.statusOrder.mark();
+	}
+
+	public onResponse(frame: FramePosition): void {
+		this.frame = frame;
+	}
+
+	public acceptState(): boolean {
+		return !this.frame || this.stateOrder.accept(this.frame, { mark: this.stateMark }) === "newer";
+	}
+
+	public acceptStatus(): boolean {
+		return !this.frame || this.statusOrder.accept(this.frame, { mark: this.statusMark }) === "newer";
+	}
+}
+
 export class V1VacuumFeatures extends BaseDeviceFeatures {
 	private static readonly autoEmptyDockStartCommand = "app_start_collect_dust";
 
@@ -48,6 +75,13 @@ export class V1VacuumFeatures extends BaseDeviceFeatures {
 	protected detectionComplete = false;
 
 	protected mapService: V1MapService;
+
+	/** Models on which pushes and responses verifiably share one frame counter over TCP and MQTT. */
+	private static readonly modelsWithSharedFrameCounter = new Set(["roborock.vacuum.a159"]);
+	private readonly stateOrder = new FrameOrder();
+	private readonly statusOrder = new FrameOrder();
+	private stateWrites: Promise<void> = Promise.resolve();
+	private statusWrites: Promise<void> = Promise.resolve();
 
 	constructor(dependencies: FeatureDependencies, duid: string, robotModel: string, config: DeviceModelConfig = { staticFeatures: [] }, profile: VacuumProfile = DEFAULT_PROFILE) {
 		super(dependencies, duid, robotModel, config);
@@ -797,8 +831,10 @@ export class V1VacuumFeatures extends BaseDeviceFeatures {
 
 	public override async updateStatus(signal?: AbortSignal): Promise<void> {
 		try {
-			const result = signal
-				? await this.deps.adapter.requestsHandler.sendRequest(this.duid, "get_prop", ["get_status"], { signal, retries: 0 })
+			const sample = this.hasSharedFrameCounter() ? new StatusSample(this.stateOrder, this.statusOrder) : undefined;
+			const options = { ...(signal && { signal, retries: 0 }), ...(sample && { observer: sample }) };
+			const result = Object.keys(options).length > 0
+				? await this.deps.adapter.requestsHandler.sendRequest(this.duid, "get_prop", ["get_status"], options)
 				: await this.deps.adapter.requestsHandler.sendRequest(this.duid, "get_prop", ["get_status"]);
 			signal?.throwIfAborted();
 			const statusData = normalizeStatusResponse(result, "state");
@@ -808,7 +844,7 @@ export class V1VacuumFeatures extends BaseDeviceFeatures {
 					await this.detectAndApplyRuntimeFeatures(statusData);
 				}
 				signal?.throwIfAborted();
-				await this.processStatus(statusData);
+				await (sample ? this.processOrderedStatus(statusData, sample) : this.processStatus(statusData));
 				const c = await this.deps.adapter.getStateAsync(`Devices.${this.duid}.cleaningInfo.clean_count`);
 				this.deps.adapter.rLog("System", this.duid, "Debug", "1.0", undefined, `status=${statusData.state ?? "?"}, clean_count=${c?.val ?? "?"}`, "debug");
 			}
@@ -846,6 +882,40 @@ export class V1VacuumFeatures extends BaseDeviceFeatures {
 		}
 	}
 
+	private hasSharedFrameCounter(): boolean {
+		return V1VacuumFeatures.modelsWithSharedFrameCounter.has(this.robotModel);
+	}
+
+	public override acceptPushedState(frame: FramePosition): FrameVerdict {
+		return this.hasSharedFrameCounter() ? this.stateOrder.accept(frame) : "unclear";
+	}
+
+	/** Writes one state after the other. setStateChanged reads before it writes, so parallel calls could leave the older value. */
+	public override writeState(state: unknown): Promise<void> {
+		const write = this.stateWrites.then(async () => {
+			const id = `Devices.${this.duid}.deviceStatus.state`;
+			await this.deps.ensureState(id, { type: "number", states: this.profile.mappings.state || VACUUM_CONSTANTS.stateCodes });
+			await this.deps.adapter.setStateChanged(id, { val: state as ioBroker.StateValue, ack: true });
+		});
+		this.stateWrites = write.catch(() => {});
+		return write;
+	}
+
+	/** Processes a get_status response, without the parts that are older than what is already known. */
+	private async processOrderedStatus(status: Record<string, unknown>, sample: StatusSample): Promise<void> {
+		const { state, ...rest } = status;
+		const writes: Promise<void>[] = [];
+
+		// Accepting and queueing must not be separated by an await, otherwise a newer push could get in between.
+		if (sample.acceptState()) writes.push(this.writeState(state));
+		if (sample.acceptStatus()) {
+			const write = this.statusWrites.then(() => this.processStatus(rest));
+			this.statusWrites = write.catch(() => {});
+			writes.push(write);
+		}
+		await Promise.all(writes);
+	}
+
 	public async processStatus(status: any): Promise<void> {
     	const validStatus = status || {};
 		const localizedErrorStates = getLocalizedErrorStates(this.deps.adapter.translationManager);
@@ -857,10 +927,7 @@ export class V1VacuumFeatures extends BaseDeviceFeatures {
 
     	// Define property processing map
     	const processors: Record<string, (val: any) => Promise<void>> = {
-    		state: async (val) => {
-    			await this.deps.ensureState(`Devices.${this.duid}.deviceStatus.state`, { type: "number", states: this.profile.mappings.state || VACUUM_CONSTANTS.stateCodes });
-    			await this.deps.adapter.setStateChanged(`Devices.${this.duid}.deviceStatus.state`, { val, ack: true });
-    		},
+    		state: (val) => this.writeState(val),
     		error_code: async (val) => {
 				await this.deps.ensureState(`Devices.${this.duid}.deviceStatus.error_code`, { type: "number", states: this.profile.mappings.error_code || localizedErrorStates });
     			await this.deps.adapter.setStateChanged(`Devices.${this.duid}.deviceStatus.error_code`, { val, ack: true });

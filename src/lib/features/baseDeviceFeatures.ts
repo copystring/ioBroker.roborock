@@ -4,6 +4,7 @@ import { z } from "zod";
 import type { Roborock } from "../../main";
 import { DeviceStateWriter } from "./deviceStateWriter";
 import { Feature } from "./features.enum";
+import type { FramePosition, FrameVerdict } from "../frameOrder";
 
 // --- Types & Interfaces ---
 
@@ -575,6 +576,14 @@ export abstract class BaseDeviceFeatures {
 	public async executeDeviceCommand(_method: string, _params?: unknown): Promise<boolean> {
 		return false;
 	}
+
+	/** Decides about a state that the device pushed. "unclear" means: do not write it, poll instead. */
+	public acceptPushedState(_frame: FramePosition): FrameVerdict {
+		return "unclear";
+	}
+
+	/** Writes a state accepted by acceptPushedState. */
+	public async writeState(_state: unknown): Promise<void> {}
 
 	/** Device status received independently of correlated RPC responses. */
 	public async onDeviceStatus(_status: Record<string, unknown>): Promise<void> {}
