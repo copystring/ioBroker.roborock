@@ -136,6 +136,7 @@ The callback returns `{ result: "ok" }` only after status processing, or `{ erro
 ### **WORK IN PROGRESS**
 
 * (copystring) Added manual and cloud map backups and selectable single-floor map history for supported V1 vacuums (#1508).
+* (ttoebbe) Added the `resolve_error` button to clear a latched dock error, like "Resolved" in the Roborock app (devices reporting `dock_error_status`).
 * (ticaki) Vacuum robots using 1.0 or L01 apply pushed states immediately and reject delayed status updates. Devices advertising IOTBaseMsg can also report status changes between polls.
 
 ### 0.8.0 (2026-10-11)
