@@ -635,7 +635,7 @@ export class requestsHandler {
 			const reqDuid = (req as any).duid || (duid || "unknown");
 			const method = (req as any).method || "";
 
-			// Log response details; for get_clean_summary / service.get_record_list / get_photo show payload size only
+			// Init status includes local device information. Log payload size only.
 			const reduceLog = method === "app_get_init_status" || method === "get_clean_summary" || method === "service.get_record_list" || method === "get_photo";
 			let extraInfo = "";
 			if (Buffer.isBuffer(result)) {

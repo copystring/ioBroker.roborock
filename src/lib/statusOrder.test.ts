@@ -218,6 +218,19 @@ describe.each(["TCP", "MQTT"] as const)("order of pushed states and %s responses
 		expect(states.get(BATTERY)).toBe(89);
 	});
 
+	it("ignores late map storage and cloud migration data", async () => {
+		const { vacuum, request } = setup(transport);
+		const setStorage = vi.fn();
+		const observe = vi.fn();
+		Object.assign(vacuum, { mapHistory: { setStorage }, cloudBackups: { observe } });
+		const first = await request();
+		const second = await request();
+		await second(12, { state: CLEANING, lab_status: 1, back_up_migration: 2 });
+		await first(11, { state: CHARGING, lab_status: 0, back_up_migration: 1 });
+		expect(setStorage.mock.calls).toEqual([[true]]);
+		expect(observe.mock.calls).toEqual([[2]]);
+	});
+
 	it("ignores an older response completely if a newer one was processed", async () => {
 		const { states, request } = setup(transport);
 		await (await request())(10, { state: CHARGING, battery: 90 });

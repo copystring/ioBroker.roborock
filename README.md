@@ -67,6 +67,40 @@ Raw DP states, named aliases and decoded app-program fields now include the avai
 
 These controls are reconstructed from the original AppPlugin and APK; write behaviour still requires confirmation on a real Zeo One.
 
+## Map backups
+
+Supported V1 vacuums expose `manual`, `history` or `cloud` under `Devices.<duid>.mapBackups`. The choice depends on device capabilities, not the number of saved floors. **Restoring overwrites the active map and can remove associated settings.** Only restore when idle or charging.
+
+### Cloud backup (owner only)
+
+Enable cloud backup and accept the privacy terms in the Roborock app. The adapter only supports devices that report consent through firmware. It never changes these settings. `mapBackups.cloud.maps.<mapId>` shows the latest backup name and `backupTime` (Unix milliseconds; 0 means unavailable). The adapter downloads encrypted mapping metadata, not map images.
+
+Check the active floor, then press the button in ioBroker Objects or write `true` from a script. No separate confirmation object or VIS dialog is required:
+
+- `mapBackups.cloud.app_backup_file_to_server` backs up the active map and can replace a previous backup.
+- `mapBackups.cloud.app_recover_server_backup_file` overwrites the active map with its latest cloud backup. The RPC cannot select a timestamp. If the backup has changed, the adapter updates the list instead of restoring it. Check the new timestamp before pressing the same button again.
+
+`back_up_migration` and `recover_migration` under `mapBackups.cloud` report 0 idle, 1 processing, 2 succeeded or 3 failed. A button reset does not mean success. If completion cannot be confirmed, verify the result in the app before restarting the adapter. Full-device restore, deletion and migration are not exposed.
+
+### Manual backup (multi-floor devices)
+
+Write `true` to a button under `mapBackups.manual`:
+
+- `manual_bak_map` saves the active map on the robot. This can replace the previous backup.
+- `recover_multi_map` **overwrites the active map** with its manual backup. If the timestamp has changed, the adapter updates the display without restoring. Check the floor and updated timestamp, then press the same button again if you still want to restore.
+
+`mapBackups.manual.maps.<mapFlag>.add_time` shows the first backup timestamp in milliseconds since the Unix epoch (0 if unavailable). Each numbered folder carries the floor name. To change floors, use the existing `commands.load_multi_map` and wait for the switch to complete. The robot accepts a map ID, not a backup ID. Both actions are blocked if the reported capacity differs from one or the active map has multiple backup entries.
+
+### Map history (single-floor devices)
+
+Enable map saving in the Roborock app. Under `mapBackups.history`:
+
+1. The list loads automatically. Press `get_recover_maps` only to refresh it. The adapter shows up to two entries, prioritizing manual edits. `maps.<id>.name` and `time` describe each entry (Unix milliseconds; 0 means no longer available).
+2. Choose a version from the `selectedId` dropdown. Scripts should wait for `ack: true`. This local selection sends no device command. `-1` means no selection.
+3. Check the version and press `recover_map`. The adapter checks both ID and timestamp against the current list. A refresh, restart or restore attempt clears the selection. Never automate confirmation on a change of `selectedId`.
+
+A button reset is not proof of success. After a timeout, check the map in the app before trying again.
+
 ## Zone cleaning
 This feature only works when map creation is enabled in the adapter options. Open the map from the Roborock tab in ioBroker Admin; no web adapter instance is required for this tab. The map is available through ioBroker Admin.
 
@@ -101,6 +135,7 @@ The callback returns `{ result: "ok" }` only after status processing, or `{ erro
 -->
 ### **WORK IN PROGRESS**
 
+* (copystring) Added manual and cloud map backups and selectable single-floor map history for supported V1 vacuums (#1508).
 * (ttoebbe) Added the `resolve_error` button to clear a latched dock error, like "Resolved" in the Roborock app (devices reporting `dock_error_status`).
 * (ticaki) Vacuum robots using 1.0 or L01 apply pushed states immediately and reject delayed status updates. Devices advertising IOTBaseMsg can also report status changes between polls.
 

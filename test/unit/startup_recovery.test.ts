@@ -170,6 +170,9 @@ describe("adapter startup recovery", () => {
 		await adapter.onReady();
 
 		expect(subscribe).toHaveBeenCalledWith("Devices.*.floors.*.load");
+		expect(subscribe).toHaveBeenCalledWith("Devices.*.mapBackups.manual.*");
+		expect(subscribe).toHaveBeenCalledWith("Devices.*.mapBackups.history.*");
+		expect(subscribe).toHaveBeenCalledWith("Devices.*.mapBackups.cloud.*");
 	});
 
 	it("backs off across repeated failures and resumes without duplicate subscriptions", async () => {

@@ -3,6 +3,7 @@ import axios from "axios";
 import * as crypto from "node:crypto";
 import { Roborock } from "../main";
 import { LoginV4Response, ProductV5Response } from "./apiTypes";
+import { loadCloudMapBackups, type CloudMapBackup } from "./cloudMapBackups";
 import { cryptoEngine } from "./cryptoEngine";
 
 // Constants
@@ -464,7 +465,14 @@ export class http_api {
 					}
 				}
 
-				const prestr = [rriot.u, rriot.s, nonce, timestamp, md5hex(urlPath), "", ""].join(":");
+				// Android signs decoded FormBody fields, not percent-encoded wire bytes.
+				let bodyHash = "";
+				if (typeof config.data === "string" && config.headers.getContentType()?.toString().startsWith("application/x-www-form-urlencoded")) {
+					const fields = new URLSearchParams(config.data);
+					const canonical = [...new Set(fields.keys())].sort().map(key => `${key}=${fields.getAll(key).join(",")}`).join("&");
+					if (canonical) bodyHash = md5hex(canonical);
+				}
+				const prestr = [rriot.u, rriot.s, nonce, timestamp, md5hex(urlPath), "", bodyHash].join(":");
 				const mac = crypto.createHmac("sha256", rriot.h).update(prestr).digest("base64");
 
 				config.headers["Authorization"] = `Hawk id="${rriot.u}", s="${rriot.s}", ts="${timestamp}", nonce="${nonce}", mac="${mac}"`;
@@ -825,6 +833,15 @@ export class http_api {
 	getReceivedDevices(): Device[] {
 		if (!this.homeData) return [];
 		return this.homeData.receivedDevices || [];
+	}
+
+	isDeviceOwner(duid: string): boolean {
+		return !!duid && this.homeData?.devices?.some(device => device.duid === duid) === true && !this.isSharedDevice(duid);
+	}
+
+	async getCloudMapBackups(duid: string): Promise<CloudMapBackup[]> {
+		if (!this.realApi || !this.isDeviceOwner(duid)) throw new Error("Cloud backup requires device ownership");
+		return loadCloudMapBackups(this.realApi, duid, this.signal);
 	}
 
 	/**

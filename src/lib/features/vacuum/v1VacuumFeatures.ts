@@ -7,7 +7,9 @@ import { BaseDeviceFeatures, DeviceModelConfig, FeatureDependencies, SKIP_COMMAN
 import { Feature } from "../features.enum";
 import { StationService } from "./services/StationService";
 import { V1ConsumableService } from "./services/V1ConsumableService";
-import { V1MapService } from "./services/V1MapService";
+import { cloudMethods, V1CloudMapBackups } from "./services/V1CloudMapBackups";
+import { backupMode, V1MapHistory } from "./services/V1MapBackups";
+import { unwrapMapResponse, V1MapService } from "./services/V1MapService";
 import { getLocalizedErrorStates } from "./adapterErrorMapping";
 import { VACUUM_CONSTANTS } from "./vacuumConstants";
 
@@ -98,12 +100,18 @@ export class V1VacuumFeatures extends BaseDeviceFeatures {
 	protected detectionComplete = false;
 
 	protected mapService: V1MapService;
+	private backupDetection: "waitingForStorage" | "started" | undefined;
+	private backupFailures = 0;
+	private retryBackupAfter = 0;
+	private cloudBackups?: V1CloudMapBackups;
+	private mapHistory?: V1MapHistory;
 
 	public readonly statusSync?: V1StatusSync;
 	private readonly stateOrder = new FrameOrder();
 	private readonly statusOrder = new FrameOrder();
 	private stateWrites: Promise<void> = Promise.resolve();
 	private statusWrites: Promise<void> = Promise.resolve();
+	private backupWrites: Promise<void> = Promise.resolve();
 
 	constructor(dependencies: FeatureDependencies, duid: string, robotModel: string, config: DeviceModelConfig = { staticFeatures: [] }, profile: VacuumProfile = DEFAULT_PROFILE) {
 		super(dependencies, duid, robotModel, config);
@@ -331,6 +339,78 @@ export class V1VacuumFeatures extends BaseDeviceFeatures {
 	@BaseDeviceFeatures.DeviceFeature(Feature.RoomMapping)
 	public async updateRoomMapping(): Promise<void> {
 		await this.mapService.updateRoomMapping();
+	}
+
+	private async detectMapBackup(labStatus: unknown): Promise<void> {
+		if (Date.now() < this.retryBackupAfter) return;
+		if (this.backupDetection === "started" || (this.protocolVersion !== "1.0" && this.protocolVersion !== "L01")) return;
+		const waiting = this.backupDetection === "waitingForStorage";
+		const saving = labStatus === 1 || labStatus === 3;
+		if (waiting && !saving) return;
+		this.backupDetection = "started";
+		try {
+			let mode: ReturnType<typeof backupMode> = "history";
+			if (!waiting) {
+				const result = unwrapMapResponse(await this.deps.adapter.requestsHandler.sendRequest(this.duid, "app_get_init_status", [], { retries: 0 }));
+				mode = backupMode(Array.isArray(result) ? result[0] : undefined);
+			}
+			if (!mode || (mode === "cloud" && !this.deps.http_api.isDeviceOwner(this.duid))) return;
+			if (mode === "history" && !saving) {
+				this.backupDetection = "waitingForStorage";
+				return;
+			}
+			const group = `mapBackups.${mode}`;
+			const folder = `Devices.${this.duid}.${group}`;
+			await this.deps.ensureFolder(`Devices.${this.duid}.mapBackups`);
+			await this.deps.ensureFolder(folder);
+			const methods = mode === "cloud" ? cloudMethods : mode === "manual" ? ["manual_bak_map", "recover_multi_map"] : ["get_recover_maps", "recover_map"];
+			for (const method of methods) {
+				const spec = { type: "boolean", role: "button", def: false, name: this.deps.adapter.translations[method] || method };
+				this.addCommand(method, spec, group);
+				await this.processCommand(folder, method, spec);
+			}
+			if (mode === "cloud") {
+				this.cloudBackups = new V1CloudMapBackups(this.deps, this.duid, this.mapService);
+			} else if (mode === "manual") {
+				await this.mapService.enableManualBackups();
+			} else {
+				this.mapHistory = new V1MapHistory(this.deps, this.duid);
+				await this.mapHistory.refresh();
+			}
+		} catch {
+			if (!this.mapHistory && !this.cloudBackups) {
+				this.backupDetection = undefined;
+				// Retry on the next regular poll, then back off for persistent failures.
+				if (++this.backupFailures > 1) this.retryBackupAfter = Date.now() + 60_000;
+			}
+			this.deps.adapter.rLog("MapManager", this.duid, "Debug", this.protocolVersion, undefined, "Map backup support could not be verified", "debug");
+		}
+	}
+
+	public async selectMapHistory(value: unknown): Promise<void> {
+		if (!this.mapHistory) throw new Error("Map history unsupported");
+		await this.mapHistory.select(value);
+	}
+
+	public override async executeDeviceCommand(method: string, params?: unknown): Promise<boolean> {
+		if (method === cloudMethods[0] || method === cloudMethods[1]) {
+			if (!this.cloudBackups || !this.getCommandSpec("mapBackups.cloud", method)) throw new Error(`${method} unsupported`);
+			await this.cloudBackups.run(method);
+			return true;
+		}
+		if (method === "get_recover_maps" || method === "recover_map") {
+			if (!this.mapHistory || !this.getCommandSpec("mapBackups.history", method)) throw new Error(`${method} unsupported`);
+			if (method === "get_recover_maps") await this.mapHistory.refresh();
+			else await this.mapHistory.restore(async () => {
+				await this.updateRoomMapping();
+				await this.updateMap();
+			});
+			return true;
+		}
+		if (method !== "manual_bak_map" && method !== "recover_multi_map") return super.executeDeviceCommand(method, params);
+		if (!this.getCommandSpec("mapBackups.manual", method)) throw new Error(`${method} unsupported`);
+		await this.mapService.runMapBackup(method);
+		return true;
 	}
 
 	public override async getCommandParams(method: string, params?: unknown, id?: string): Promise<unknown> {
@@ -913,7 +993,12 @@ export class V1VacuumFeatures extends BaseDeviceFeatures {
 					await this.detectAndApplyRuntimeFeatures(statusData);
 				}
 				signal?.throwIfAborted();
-				await (sample ? this.processOrderedStatus(statusData, sample) : this.processStatus(statusData));
+				if (sample) {
+					await this.processOrderedStatus(statusData, sample, !signal);
+				} else {
+					await this.processStatus(statusData);
+					if (!signal) await this.updateBackupStatus(statusData);
+				}
 				const c = await this.deps.adapter.getStateAsync(`Devices.${this.duid}.cleaningInfo.clean_count`);
 				this.deps.adapter.rLog("System", this.duid, "Debug", "1.0", undefined, `status=${statusData.state ?? "?"}, clean_count=${c?.val ?? "?"}`, "debug");
 			}
@@ -994,8 +1079,17 @@ export class V1VacuumFeatures extends BaseDeviceFeatures {
 		return write;
 	}
 
+	private async updateBackupStatus(statusData: Record<string, unknown>): Promise<void> {
+		if (this.mapHistory && "lab_status" in statusData) {
+			await this.mapHistory.setStorage(statusData.lab_status === 1 || statusData.lab_status === 3);
+		} else if ("map_status" in statusData || "lab_status" in statusData) {
+			await this.detectMapBackup(statusData.lab_status);
+		}
+		if (this.cloudBackups) await this.cloudBackups.observe(statusData.back_up_migration);
+	}
+
 	/** Processes a get_status response, without the parts that are older than what is already known. */
-	private async processOrderedStatus(status: Record<string, unknown>, sample: StatusSample): Promise<void> {
+	private async processOrderedStatus(status: Record<string, unknown>, sample: StatusSample, updateBackups: boolean): Promise<void> {
 		const { state, ...rest } = status;
 		const writes: Promise<void>[] = [];
 
@@ -1008,7 +1102,14 @@ export class V1VacuumFeatures extends BaseDeviceFeatures {
 		if (acceptState) writes.push(this.writeState(state));
 		if (acceptStatus) {
 			this.statusSync?.observePoll(status);
-			writes.push(this.enqueueStatus(rest));
+			const write = this.enqueueStatus(rest);
+			writes.push(write);
+			if (updateBackups) {
+				// Keep poll order without making status pushes wait for backup RPCs.
+				const backup = Promise.all([this.backupWrites, write]).then(() => this.updateBackupStatus(rest));
+				this.backupWrites = backup.catch(() => {});
+				writes.push(backup);
+			}
 		}
 		await Promise.all(writes);
 	}
