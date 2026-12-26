@@ -291,7 +291,9 @@ export class DeviceManager {
 	public async handlePushedState(duid: string, stateCode: number, frame: FramePosition): Promise<void> {
 		const handler = this.deviceFeatureHandlers.get(duid);
 		const verdict = handler?.acceptPushedState?.(frame) ?? "unclear";
-		if (verdict === "stale") return;
+		if (verdict === "duplicate") return;
+		this.skipPollUntilNextHomeData.delete(duid); // the device is reachable again
+		if (verdict === "older") return; // checked with the next poll, see needsStatusCheck
 
 		if (this.lastStateCode.get(duid) !== stateCode) this.requestedPolls.add(duid);
 		if (verdict === "newer") {
@@ -345,7 +347,8 @@ export class DeviceManager {
 				const lastState = this.lastStateCode.get(duid) || 0;
 				const isActive = this.isActiveState(lastState);
 				const isFastTick = (mainUpdateCount % 2 === 0);
-				const shouldPoll = isSlowTick || (isActive && isFastTick) || this.requestedPolls.has(duid);
+				const isRequested = this.requestedPolls.has(duid) || handler.needsStatusCheck?.();
+				const shouldPoll = isSlowTick || (isActive && isFastTick) || isRequested;
 
 				if (!shouldPoll) continue;
 
@@ -354,7 +357,8 @@ export class DeviceManager {
 						await this.adapter.updateDeviceInfo(duid, cloudDevices);
 						await this.updateHomeDataDeviceStatus(duid, cloudDevices);
 					}
-					if (!device.online) continue;
+					// A push proves that the device is online, the cloud data may be up to one slow tick old.
+					if (!device.online && !isRequested) continue;
 					const version = await this.adapter.getDeviceProtocolVersion(duid);
 					if (this.pollingDevices.has(duid)) {
 						this.adapter.rLog("System", duid, "Debug", version, undefined, "Skipping poll because previous poll is still running.", "debug");

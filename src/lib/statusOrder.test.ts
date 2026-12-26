@@ -18,7 +18,8 @@ class TestVacuum extends V1VacuumFeatures {
 	}
 }
 
-function setup(transport: "TCP" | "MQTT", model = "roborock.vacuum.a159") {
+function setup(initialTransport: "TCP" | "MQTT", model = "roborock.vacuum.a159") {
+	let transport = initialTransport;
 	const states = new Map<string, unknown>();
 	const reads: Array<() => void> = [];
 	let holdReads = false;
@@ -51,7 +52,7 @@ function setup(transport: "TCP" | "MQTT", model = "roborock.vacuum.a159") {
 	adapter.requestsHandler = new requestsHandler(adapter);
 	vi.spyOn(adapter.mqtt_api, "isConnected").mockReturnValue(true);
 	vi.spyOn(adapter.mqtt_api, "sendMessage").mockResolvedValue(undefined);
-	vi.spyOn(adapter.local_api, "isConnected").mockReturnValue(transport === "TCP");
+	vi.spyOn(adapter.local_api, "isConnected").mockImplementation(() => transport === "TCP");
 	vi.spyOn(adapter.local_api, "sendMessage").mockReturnValue(true);
 	vi.spyOn(adapter.requestsHandler.messageParser, "buildPayload").mockResolvedValue("{}");
 	vi.spyOn(adapter.requestsHandler.messageParser, "buildRoborockMessage").mockResolvedValue(Buffer.from("frame"));
@@ -70,22 +71,26 @@ function setup(transport: "TCP" | "MQTT", model = "roborock.vacuum.a159") {
 		const done = vacuum.updateStatus();
 		await vi.advanceTimersByTimeAsync(0);
 		const id = [...adapter.pendingRequests.keys()].find(key => !known.has(key));
-		return async (timestamp: number, seq: number, status: Record<string, unknown>, wait = true) => {
+		return async (seq: number, status: Record<string, unknown>, wait = true) => {
 			const dps = { "102": JSON.stringify({ id, result: [status] }) };
 			if (transport === "TCP") {
-				adapter.local_api.resolveLocalProtocol4Payload(DUID, "1.0", 4, { t: timestamp, dps }, { seq, timestamp });
+				adapter.local_api.resolveLocalProtocol4Payload(DUID, "1.0", 4, { t: 1, dps }, { seq });
 			} else {
-				await adapter.mqtt_api.handleDecodedMessage(DUID, { version: "1.0", protocol: 102, seq, timestamp, payload: Buffer.from(JSON.stringify({ t: timestamp, dps })) });
+				await adapter.mqtt_api.handleDecodedMessage(DUID, { version: "1.0", protocol: 102, seq, timestamp: 1, payload: Buffer.from(JSON.stringify({ t: 1, dps })) });
 			}
 			if (wait) await done;
 		};
 	};
-	const push = (timestamp: number, seq: number, state: number) => adapter.mqtt_api.handleDecodedMessage(DUID, {
-		version: "1.0", protocol: 102, seq, timestamp, payload: Buffer.from(JSON.stringify({ t: timestamp, dps: { "121": state } })),
+	const push = (seq: number, state: number) => adapter.mqtt_api.handleDecodedMessage(DUID, {
+		version: "1.0", protocol: 102, seq, timestamp: 1, payload: Buffer.from(JSON.stringify({ t: 1, dps: { "121": state } })),
 	});
 	return {
-		vacuum, manager, states, request, push,
+		adapter, vacuum, manager, states, request, push,
+		checkRequested: () => vacuum.needsStatusCheck(),
 		pollRequested: () => (manager as any).requestedPolls.has(DUID),
+		reconnect: (next: "TCP" | "MQTT") => {
+			transport = next;
+		},
 		holdStateReads: () => {
 			holdReads = true;
 		},
@@ -108,98 +113,170 @@ describe.each(["TCP", "MQTT"] as const)("order of pushed states and %s responses
 
 	it("writes a pushed state at once and requests one poll", async () => {
 		const { states, request, push, pollRequested } = setup(transport);
-		await (await request())(100, 10, { state: CHARGING, battery: 90 });
-		await push(101, 11, CLEANING);
+		await (await request())(10, { state: CHARGING, battery: 90 });
+		await push(11, CLEANING);
 		expect(states.get(STATE)).toBe(CLEANING);
 		expect(pollRequested()).toBe(true);
 	});
 
-	it("ignores duplicate and older pushes without a poll", async () => {
-		const { states, request, push, pollRequested } = setup(transport);
-		await (await request())(100, 10, { state: CHARGING, battery: 90 });
-		await push(100, 10, CLEANING);
-		await push(100, 9, CLEANING);
-		await push(99, 8, CLEANING);
+	it("ignores a duplicate push without a poll", async () => {
+		const { states, push, pollRequested, checkRequested } = setup(transport);
+		await push(10, CHARGING);
+		await push(10, CLEANING);
 		expect(states.get(STATE)).toBe(CHARGING);
-		expect(pollRequested()).toBe(false);
+		expect(pollRequested()).toBe(true); // for the first one
+		expect(checkRequested()).toBe(false);
 	});
 
-	it("keeps a newer push when an older response of the same second arrives late, but takes its other fields", async () => {
+	it("does not write a late push, but checks it", async () => {
+		const { states, request, push, checkRequested } = setup(transport);
+		await (await request())(10, { state: CHARGING, battery: 90 });
+		await push(9, CLEANING);
+		expect(states.get(STATE)).toBe(CHARGING);
+		expect(checkRequested()).toBe(true);
+		await (await request())(11, { state: CHARGING, battery: 90 });
+		expect(states.get(STATE)).toBe(CHARGING);
+		expect(checkRequested()).toBe(false);
+	});
+
+	it("keeps a newer push when an older response arrives late, but takes its other fields", async () => {
 		const { states, request, push } = setup(transport);
-		await (await request())(100, 10, { state: CHARGING, battery: 90 });
+		await (await request())(10, { state: CHARGING, battery: 90 });
 		const respond = await request();
-		await push(101, 12, CLEANING);
-		await respond(101, 11, { state: CHARGING, battery: 89 });
+		await push(12, CLEANING);
+		await respond(11, { state: CHARGING, battery: 89 });
 		expect(states.get(STATE)).toBe(CLEANING);
 		expect(states.get(BATTERY)).toBe(89);
 	});
 
 	it("ignores an older response completely if a newer one was processed", async () => {
 		const { states, request } = setup(transport);
-		await (await request())(100, 10, { state: CHARGING, battery: 90 });
+		await (await request())(10, { state: CHARGING, battery: 90 });
 		const first = await request();
 		const second = await request();
-		await second(101, 12, { state: CLEANING, battery: 88 });
-		await first(101, 11, { state: CHARGING, battery: 89 });
+		await second(12, { state: CLEANING, battery: 88 });
+		await first(11, { state: CHARGING, battery: 89 });
 		expect(states.get(STATE)).toBe(CLEANING);
 		expect(states.get(BATTERY)).toBe(88);
 	});
 
 	it("does not let a slow write of an older state overwrite a newer push", async () => {
 		const { states, request, push, holdStateReads, releaseStateReads } = setup(transport);
-		await (await request())(100, 10, { state: CHARGING, battery: 90 });
+		await (await request())(10, { state: CHARGING, battery: 90 });
 		const respond = await request();
 		holdStateReads();
-		await respond(101, 11, { state: CLEANING, battery: 89 }, false);
+		await respond(11, { state: CLEANING, battery: 89 }, false);
 		await vi.advanceTimersByTimeAsync(0);
-		const pushed = push(101, 12, CHARGING); // same value as before the slow write
+		const pushed = push(12, CHARGING); // same value as before the slow write
 		await vi.advanceTimersByTimeAsync(0);
 		await releaseStateReads();
 		await pushed;
 		expect(states.get(STATE)).toBe(CHARGING);
 	});
 
-	it("follows a counter that restarts, also with a late frame from before", async () => {
+	it("ignores an older response while several newer pushes arrive", async () => {
+		const { states, request, push, checkRequested } = setup(transport);
+		await (await request())(10, { state: CHARGING, battery: 90 });
+		const respond = await request();
+		await push(12, CLEANING);
+		await push(13, PAUSED);
+		await respond(11, { state: CHARGING, battery: 89 });
+		expect(states.get(STATE)).toBe(PAUSED);
+		expect(checkRequested()).toBe(false);
+	});
+
+	it("follows a robot reboot with the response after the first push", async () => {
+		const { states, request, push, checkRequested } = setup(transport);
+		await (await request())(17000, { state: CLEANING, battery: 90 });
+		await push(1, CHARGING);
+		expect(states.get(STATE)).toBe(CLEANING);
+		expect(checkRequested()).toBe(true);
+		await (await request())(2, { state: CHARGING, battery: 91 });
+		expect(states.get(STATE)).toBe(CHARGING);
+		expect(states.get(BATTERY)).toBe(91);
+		expect(checkRequested()).toBe(false);
+		await push(3, PAUSED);
+		expect(states.get(STATE)).toBe(PAUSED);
+	});
+
+	it("keeps the order of concurrent requests after a robot reboot", async () => {
+		const { states, request } = setup(transport);
+		await (await request())(17000, { state: CLEANING, battery: 90 });
+		const first = await request();
+		const second = await request();
+		await second(6, { state: CHARGING, battery: 92 });
+		await first(5, { state: PAUSED, battery: 91 });
+		expect(states.get(STATE)).toBe(CHARGING);
+		expect(states.get(BATTERY)).toBe(92);
+	});
+
+	it("checks again if a push after a robot reboot overtakes the response", async () => {
+		const { states, request, push, checkRequested } = setup(transport);
+		await (await request())(17000, { state: CLEANING, battery: 90 });
+		const respond = await request();
+		await push(7, PAUSED);
+		await respond(6, { state: CHARGING, battery: 91 });
+		expect(states.get(STATE)).toBe(CHARGING);
+		expect(checkRequested()).toBe(true);
+		await (await request())(8, { state: PAUSED, battery: 91 });
+		expect(states.get(STATE)).toBe(PAUSED);
+		expect(checkRequested()).toBe(false);
+	});
+
+	it("corrects a late frame from before a robot reboot with the next response", async () => {
 		const { states, request, push, pollRequested } = setup(transport);
-		await (await request())(100, 17000, { state: CLEANING, battery: 90 });
-		await push(160, 1, CHARGING);
-		expect(states.get(STATE)).toBe(CHARGING);
-		await push(100, 17001, PAUSED);
-		expect(states.get(STATE)).toBe(CHARGING);
-		await (await request())(161, 2, { state: CLEANING, battery: 91 });
-		expect(states.get(STATE)).toBe(CLEANING);
-		expect(states.get(BATTERY)).toBe(91);
+		await (await request())(17000, { state: CLEANING, battery: 90 });
+		await (await request())(5, { state: CHARGING, battery: 91 });
+		await push(17001, PAUSED);
 		expect(pollRequested()).toBe(true);
-	});
-
-	it("recovers with the next poll if the clock was reset too", async () => {
-		const { states, request, push } = setup(transport);
-		await (await request())(100_000, 17000, { state: CLEANING, battery: 90 });
-		await push(50, 1, CHARGING);
-		expect(states.get(STATE)).toBe(CLEANING);
-		await (await request())(51, 2, { state: CHARGING, battery: 91 });
+		await (await request())(6, { state: CHARGING, battery: 92 });
 		expect(states.get(STATE)).toBe(CHARGING);
-		expect(states.get(BATTERY)).toBe(91);
-		await push(52, 3, CLEANING);
+		expect(states.get(BATTERY)).toBe(92);
+		await push(7, CLEANING);
 		expect(states.get(STATE)).toBe(CLEANING);
 	});
 
-	it("follows the uint32 wrap within a second", async () => {
-		const { states, request, push } = setup(transport);
-		await (await request())(100, 0xffffffff, { state: CHARGING, battery: 90 });
-		await push(100, 0, CLEANING);
+	it("keeps the order across a reconnect over the other transport", async () => {
+		const { states, request, push, reconnect, checkRequested } = setup(transport);
+		await (await request())(10, { state: CHARGING, battery: 90 });
+		await push(12, CLEANING);
+		reconnect(transport === "TCP" ? "MQTT" : "TCP");
+		await push(11, CHARGING);
 		expect(states.get(STATE)).toBe(CLEANING);
-		await push(100, 0xffffffff, CHARGING);
+		await (await request())(13, { state: PAUSED, battery: 89 });
+		expect(states.get(STATE)).toBe(PAUSED);
+		expect(states.get(BATTERY)).toBe(89);
+		expect(checkRequested()).toBe(false);
+	});
+
+	it("does not repeat a failed check at once", async () => {
+		const { adapter, vacuum, request, push, checkRequested } = setup(transport);
+		await (await request())(17000, { state: CLEANING, battery: 90 });
+		await push(1, CHARGING);
+		vi.spyOn(adapter.requestsHandler, "sendRequest").mockImplementation(async (...args: any[]) => {
+			args[3].observer.onSend();
+			throw new Error("timeout");
+		});
+		await expect(vacuum.updateStatus()).rejects.toThrow("timeout");
+		expect(checkRequested()).toBe(false);
+	});
+
+	it("follows the uint32 wrap", async () => {
+		const { states, request, push } = setup(transport);
+		await (await request())(0xffffffff, { state: CHARGING, battery: 90 });
+		await push(0, CLEANING);
+		expect(states.get(STATE)).toBe(CLEANING);
+		await push(0xffffffff, CHARGING);
 		expect(states.get(STATE)).toBe(CLEANING);
 	});
 
 	it("only polls after a push on a model whose counter was not tested", async () => {
 		const { states, request, push, pollRequested } = setup(transport, "roborock.vacuum.a70");
-		await (await request())(100, 10, { state: CHARGING, battery: 90 });
-		await push(101, 11, CLEANING);
+		await (await request())(10, { state: CHARGING, battery: 90 });
+		await push(11, CLEANING);
 		expect(states.get(STATE)).toBe(CHARGING);
 		expect(pollRequested()).toBe(true);
-		await (await request())(1, 1, { state: CLEANING, battery: 89 });
+		await (await request())(1, { state: CLEANING, battery: 89 });
 		expect(states.get(STATE)).toBe(CLEANING);
 	});
 });
@@ -215,11 +292,34 @@ describe("poll after pushes", () => {
 		manager.startPolling();
 		await vi.advanceTimersByTimeAsync(5000);
 		updateStatus.mockClear();
-		await push(100, 10, 3);
-		await push(100, 11, PAUSED);
-		await push(101, 12, 100);
+		await push(10, 3);
+		await push(11, PAUSED);
+		await push(12, 100);
 		await vi.advanceTimersByTimeAsync(10_000);
 		expect(updateStatus).toHaveBeenCalledTimes(1);
+		manager.stopPolling();
+	});
+
+	it("combines several checks into one poll", async () => {
+		const { vacuum, manager, request, push } = setup("TCP");
+		vi.spyOn(vacuum, "updateCleanSummary").mockResolvedValue(undefined);
+		await (await request())(17000, { state: CHARGING, battery: 90 });
+		const updateStatus = vi.spyOn(vacuum, "updateStatus").mockResolvedValue(undefined);
+		manager.startPolling();
+		await vi.advanceTimersByTimeAsync(5000);
+		updateStatus.mockRestore();
+		const sendRequest = vi.spyOn((vacuum as any).deps.adapter.requestsHandler, "sendRequest").mockImplementation(async (...args: any[]) => {
+			args[3].observer.onSend();
+			await new Promise(resolve => setTimeout(resolve, 1500));
+			args[3].observer.onResponse({ seq: 5 });
+			return [{ state: CHARGING, battery: 91 }];
+		});
+		await push(1, CHARGING);
+		await push(2, CHARGING);
+		await vi.advanceTimersByTimeAsync(1200);
+		await push(3, CHARGING); // while the check is on its way
+		await vi.advanceTimersByTimeAsync(10_000);
+		expect(sendRequest).toHaveBeenCalledTimes(1);
 		manager.stopPolling();
 	});
 });

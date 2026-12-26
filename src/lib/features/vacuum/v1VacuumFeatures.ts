@@ -1,6 +1,6 @@
 import { withStatusRefreshDeadline } from "../statusRefreshDeadline";
 import { normalizeStatusResponse } from "../statusResponse";
-import { FrameOrder, type FramePosition, type FrameVerdict, type RequestObserver } from "../../frameOrder";
+import { FrameOrder, isAfter, type FrameMark, type FramePosition, type FrameVerdict, type RequestObserver } from "../../frameOrder";
 import PQueue from "p-queue";
 import { BaseDeviceFeatures, DeviceModelConfig, FeatureDependencies } from "../baseDeviceFeatures";
 import { Feature } from "../features.enum";
@@ -41,27 +41,37 @@ export const DEFAULT_PROFILE: VacuumProfile = {
 
 /** One get_status request: when it was sent and which frame answered it. */
 class StatusSample implements RequestObserver {
-	private stateMark?: FramePosition;
-	private statusMark?: FramePosition;
+	private stateMark?: FrameMark;
+	private statusMark?: FrameMark;
 	private frame?: FramePosition;
+	private checks: readonly FramePosition[] = [];
 
 	constructor(private readonly stateOrder: FrameOrder, private readonly statusOrder: FrameOrder) {}
 
 	public onSend(): void {
 		this.stateMark = this.stateOrder.mark();
 		this.statusMark = this.statusOrder.mark();
+		this.checks = this.stateOrder.openChecks();
 	}
 
 	public onResponse(frame: FramePosition): void {
 		this.frame = frame;
+		// Of the pushes that came in the meantime it only explains those the device sent before it.
+		const explained = this.stateOrder.openChecks().filter(push => isAfter(frame.seq, push.seq));
+		this.checks = [...this.checks, ...explained];
 	}
 
 	public acceptState(): boolean {
-		return !this.frame || this.stateOrder.accept(this.frame, { mark: this.stateMark }) === "newer";
+		return !this.frame || this.stateOrder.accept(this.frame, this.stateMark) === "newer";
 	}
 
 	public acceptStatus(): boolean {
-		return !this.frame || this.statusOrder.accept(this.frame, { mark: this.statusMark }) === "newer";
+		return !this.frame || this.statusOrder.accept(this.frame, this.statusMark) === "newer";
+	}
+
+	/** Also closes the checks after a failed request, otherwise it would be repeated every second. The next regular poll makes up for it. */
+	public finish(): void {
+		this.stateOrder.closeChecks(this.checks);
 	}
 }
 
@@ -830,8 +840,8 @@ export class V1VacuumFeatures extends BaseDeviceFeatures {
 	}
 
 	public override async updateStatus(signal?: AbortSignal): Promise<void> {
+		const sample = this.hasSharedFrameCounter() ? new StatusSample(this.stateOrder, this.statusOrder) : undefined;
 		try {
-			const sample = this.hasSharedFrameCounter() ? new StatusSample(this.stateOrder, this.statusOrder) : undefined;
 			const options = { ...(signal && { signal, retries: 0 }), ...(sample && { observer: sample }) };
 			const result = Object.keys(options).length > 0
 				? await this.deps.adapter.requestsHandler.sendRequest(this.duid, "get_prop", ["get_status"], options)
@@ -851,6 +861,8 @@ export class V1VacuumFeatures extends BaseDeviceFeatures {
 		} catch (e: any) {
 			this.deps.adapter.rLog("System", this.duid, "Warn", undefined, undefined, `Failed to update status: ${e.message}`, "warn");
 			throw e;
+		} finally {
+			sample?.finish();
 		}
 	}
 
@@ -887,7 +899,14 @@ export class V1VacuumFeatures extends BaseDeviceFeatures {
 	}
 
 	public override acceptPushedState(frame: FramePosition): FrameVerdict {
-		return this.hasSharedFrameCounter() ? this.stateOrder.accept(frame) : "unclear";
+		if (!this.hasSharedFrameCounter()) return "unclear";
+		const verdict = this.stateOrder.accept(frame);
+		if (verdict === "older") this.stateOrder.addCheck(frame);
+		return verdict;
+	}
+
+	public override needsStatusCheck(): boolean {
+		return this.stateOrder.openChecks().length > 0;
 	}
 
 	/** Writes one state after the other. setStateChanged reads before it writes, so parallel calls could leave the older value. */

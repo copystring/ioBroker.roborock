@@ -8,6 +8,7 @@ const CLEANING = 5;
 
 describe("state pushed by a V1 device", () => {
 	let state: number;
+	let online: boolean;
 	let adapter: any;
 	let updateStatus: ReturnType<typeof vi.fn>;
 	let api: mqtt_api;
@@ -18,6 +19,7 @@ describe("state pushed by a V1 device", () => {
 	beforeEach(async () => {
 		vi.useFakeTimers();
 		state = CHARGING;
+		online = true;
 		updateStatus = vi.fn().mockResolvedValue(undefined);
 		adapter = {
 			config: { updateInterval: 60 },
@@ -25,7 +27,7 @@ describe("state pushed by a V1 device", () => {
 			requestsHandler: { isRequestRecentlyFinished: vi.fn(() => false) },
 			http_api: {
 				updateHomeData: vi.fn().mockResolvedValue(undefined),
-				getDevices: () => [{ duid: DUID, online: true }],
+				getDevices: () => [{ duid: DUID, online }],
 			},
 			updateDeviceInfo: vi.fn().mockResolvedValue(undefined),
 			getB01Variant: vi.fn().mockResolvedValue(undefined),
@@ -71,6 +73,27 @@ describe("state pushed by a V1 device", () => {
 		await push({ "121": 100 });
 		await vi.advanceTimersByTimeAsync(10_000);
 		expect(updateStatus).toHaveBeenCalledTimes(1);
+	});
+
+	it("polls at once after a robot reboot, although the cloud data still says offline", async () => {
+		online = false;
+		await vi.advanceTimersByTimeAsync(10_000);
+		expect(updateStatus).not.toHaveBeenCalled();
+
+		await push({ "121": 6 });
+		await vi.advanceTimersByTimeAsync(1000);
+		expect(updateStatus).toHaveBeenCalledTimes(1);
+	});
+
+	it("polls at once after a failed poll if the device reports again", async () => {
+		updateStatus.mockRejectedValueOnce(new Error("timeout"));
+		await push({ "121": 100 });
+		await vi.advanceTimersByTimeAsync(5000);
+		expect(updateStatus).toHaveBeenCalledTimes(1);
+
+		await push({ "121": 100 });
+		await vi.advanceTimersByTimeAsync(1000);
+		expect(updateStatus).toHaveBeenCalledTimes(2);
 	});
 
 	it("does not poll for a known state, other values or other protocols", async () => {

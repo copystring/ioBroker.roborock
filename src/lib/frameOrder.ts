@@ -1,7 +1,7 @@
 import type { Frame } from "./messageParser";
 
-/** Position of a frame in the output of a device: the device clock in seconds and the frame counter (uint32). */
-export type FramePosition = Pick<Frame, "seq" | "timestamp">;
+/** Position of a frame in the output of a device: its frame counter (uint32). */
+export type FramePosition = Pick<Frame, "seq">;
 
 /** Lets the sender of a request see when it goes out and which frame answers it. A retry calls both again. */
 export interface RequestObserver {
@@ -11,41 +11,70 @@ export interface RequestObserver {
 
 /**
  * newer: sent after the last accepted frame.
- * stale: a duplicate, or sent before the last accepted frame.
- * unclear: counter and clock contradict each other, e.g. a late frame from before a restart, or the clock was set back.
+ * duplicate: the last accepted frame again.
+ * older: a late frame, or the first one after the counter restarted. Only the answer to a request can tell.
+ * unclear: the order of the frames of this device is not known.
  */
-export type FrameVerdict = "newer" | "stale" | "unclear";
+export type FrameVerdict = "newer" | "duplicate" | "older" | "unclear";
 
-/**
- * Compares the clock first, then the counter. While the counter runs, both agree. After a restart
- * the counter may begin again, then the clock still tells that the frame is newer.
- */
-export function compareFrames(frame: FramePosition, last: FramePosition): FrameVerdict {
-	const distance = (frame.seq - last.seq) >>> 0; // wraps like the counter itself
-	const isAhead = distance !== 0 && distance < 0x80000000;
-
-	if (frame.timestamp > last.timestamp) return "newer";
-	if (frame.timestamp === last.timestamp) return isAhead ? "newer" : "stale";
-	return isAhead ? "unclear" : "stale";
+/** The last accepted frame at the moment a request was sent. */
+export interface FrameMark {
+	readonly seq: number;
+	readonly epoch: number;
 }
 
-/** Remembers the newest accepted frame for one kind of data of one device. */
+/** Whether a frame was sent after another one of the same epoch. Wraps like the counter itself. */
+export function isAfter(seq: number, reference: number): boolean {
+	const distance = (seq - reference) >>> 0;
+	return distance !== 0 && distance < 0x80000000;
+}
+
+/**
+ * Remembers the newest accepted frame for one kind of data of one device, by the frame counter alone.
+ *
+ * The device creates the answer to a request after every frame that was received before the request was sent.
+ * So an answer that is not after the mark of its request proves that the counter restarted: a new epoch begins.
+ * Neither the clock nor a reconnect is needed for that, and nothing else resets the counter.
+ */
 export class FrameOrder {
-	private last?: FramePosition;
+	private last?: number;
+	private epoch = 0;
+	private checks: FramePosition[] = [];
 
 	/** Marks the moment at which a request is sent. */
-	public mark(): FramePosition | undefined {
-		return this.last;
+	public mark(): FrameMark | undefined {
+		return this.last === undefined ? undefined : { seq: this.last, epoch: this.epoch };
 	}
 
-	/**
-	 * Accepts the frame if it is newer. The answer to a request is newer in any case if nothing was
-	 * accepted since the request was sent. This also recovers from a counter or clock that jumped back.
-	 */
-	public accept(frame: FramePosition, request?: { mark: FramePosition | undefined }): FrameVerdict {
-		const isAnswerToLatest = request !== undefined && request.mark === this.last;
-		const verdict = !this.last || isAnswerToLatest ? "newer" : compareFrames(frame, this.last);
-		if (verdict === "newer") this.last = { seq: frame.seq, timestamp: frame.timestamp };
-		return verdict;
+	/** Accepts the frame if it is newer. `mark` belongs to the request that the frame answers. */
+	public accept(frame: FramePosition, mark?: FrameMark): FrameVerdict {
+		if (this.last === undefined) {
+			this.last = frame.seq;
+			return "newer";
+		}
+		// A mark of an earlier epoch says nothing about the current one.
+		if (mark && mark.epoch === this.epoch && !isAfter(frame.seq, mark.seq)) {
+			this.epoch++;
+			this.last = frame.seq;
+			return "newer";
+		}
+		if (frame.seq === this.last) return "duplicate";
+		if (!isAfter(frame.seq, this.last)) return "older";
+		this.last = frame.seq;
+		return "newer";
+	}
+
+	/** Keeps an older frame until an answer tells whether it was late or the counter restarted. */
+	public addCheck(frame: FramePosition): void {
+		this.checks.push(frame);
+	}
+
+	/** The older frames that no answer has explained yet. One answer is enough for all of them. */
+	public openChecks(): readonly FramePosition[] {
+		return [...this.checks];
+	}
+
+	public closeChecks(done: readonly FramePosition[]): void {
+		this.checks = this.checks.filter(check => !done.includes(check));
 	}
 }

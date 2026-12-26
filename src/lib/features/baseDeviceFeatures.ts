@@ -577,9 +577,14 @@ export abstract class BaseDeviceFeatures {
 		return false;
 	}
 
-	/** Decides about a state that the device pushed. "unclear" means: do not write it, poll instead. */
+	/** Decides about a state that the device pushed. Only a "newer" one may be written. */
 	public acceptPushedState(_frame: FramePosition): FrameVerdict {
 		return "unclear";
+	}
+
+	/** Whether a status response is needed to tell a late push from a restarted frame counter. */
+	public needsStatusCheck(): boolean {
+		return false;
 	}
 
 	/** Writes a state accepted by acceptPushedState. */
