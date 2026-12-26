@@ -534,41 +534,31 @@ export class V1VacuumFeatures extends BaseDeviceFeatures {
 	 * The robot rejects array params with -10007, so the code is always sent as an object.
 	 */
 	private async getResolveErrorParams(): Promise<{ error_code: number } | typeof SKIP_COMMAND> {
-		const status = await this.fetchFreshStatus();
-		if (!status) {
+		const before = this.statusOrder.mark();
+		let status: Record<string, unknown>;
+		try {
+			const result = await this.deps.adapter.requestsHandler.sendRequest(this.duid, "get_prop", ["get_status"]);
+			status = normalizeStatusResponse(result, "state");
+		} catch (e: unknown) {
+			this.deps.adapter.rLog("System", this.duid, "Warn", "1.0", undefined, `resolve_error: status request failed (${this.deps.adapter.errorMessage(e)}), nothing sent`, "warn");
 			return SKIP_COMMAND;
 		}
 
-		const dockErrorCode = Number(status.dock_error_status);
-		if (!Number.isInteger(dockErrorCode) || dockErrorCode <= 0) {
+		// A concurrent report or poll may have cleared the error. Don't advance the regular poll's frame order here.
+		const after = this.statusOrder.mark();
+		if (before?.epoch !== after?.epoch || before?.seq !== after?.seq || this.statusSync?.isStalePoll(status)) {
+			this.deps.adapter.rLog("System", this.duid, "Warn", "1.0", undefined, "resolve_error: status may be outdated, nothing sent", "warn");
+			return SKIP_COMMAND;
+		}
+
+		const dockErrorCode = status.dock_error_status;
+		if (typeof dockErrorCode !== "number" || !Number.isSafeInteger(dockErrorCode) || dockErrorCode <= 0) {
 			this.deps.adapter.rLog("System", this.duid, "Warn", "1.0", undefined, "resolve_error: no dock error pending, nothing sent", "warn");
 			return SKIP_COMMAND;
 		}
 
 		this.deps.adapter.rLog("System", this.duid, "Info", "1.0", undefined, `Resolving dock_error_status ${dockErrorCode}`, "info");
 		return { error_code: dockErrorCode };
-	}
-
-	/**
-	 * Requests get_status and accepts the response formats seen from V1 devices:
-	 * the plain status object or the object wrapped in (nested) single-element arrays.
-	 * @returns The status object, or undefined if the request failed or the response is invalid.
-	 */
-	private async fetchFreshStatus(): Promise<Record<string, unknown> | undefined> {
-		let result: unknown;
-		try {
-			result = await this.deps.adapter.requestsHandler.sendRequest(this.duid, "get_prop", ["get_status"]);
-		} catch (e: unknown) {
-			this.deps.adapter.rLog("System", this.duid, "Warn", "1.0", undefined, `resolve_error: status request failed (${this.deps.adapter.errorMessage(e)}), nothing sent`, "warn");
-			return undefined;
-		}
-
-		const status = this.unwrapSingleElementArrays(result);
-		if (!this.isPlainObject(status)) {
-			this.deps.adapter.rLog("System", this.duid, "Warn", "1.0", undefined, `resolve_error: invalid status response ${JSON.stringify(result)}, nothing sent`, "warn");
-			return undefined;
-		}
-		return status;
 	}
 
 	public async updateCleanSummary(): Promise<void> {

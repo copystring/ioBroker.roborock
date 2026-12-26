@@ -29,6 +29,7 @@ describe("resolve_error command", () => {
 		sendRequest = vi.fn(async (_duid: string, method: string, params: any) => mockRobot.handleRequest(method, params));
 
 		const depsMock: any = {
+			advertisedPv: "1.0",
 			adapter: mockAdapter,
 			log: mockAdapter.log,
 			ensureState: async (id: string, common: any) => {
@@ -109,9 +110,9 @@ describe("resolve_error command", () => {
 
 	it.each([
 		["plain object", { state: 8, dock_error_status: 42 }],
+		["versioned status", { version: "1.0", data: [{ state: 8, dock_error_status: 42 }] }],
 		["wrapped in an array", [{ state: 8, dock_error_status: 42 }]],
-		["wrapped twice", [[{ state: 8, dock_error_status: 42 }]]],
-		["code as string", [{ state: 8, dock_error_status: "42" }]]
+		["wrapped twice", [[{ state: 8, dock_error_status: 42 }]]]
 	])("accepts the status response %s", async (_label, response) => {
 		sendRequest.mockResolvedValueOnce(response);
 
@@ -124,9 +125,35 @@ describe("resolve_error command", () => {
 		["a string result", ["ok"]],
 		["several entries", [{ dock_error_status: 42 }, { dock_error_status: 42 }]],
 		["no dock_error_status", [{ state: 8 }]],
-		["a non-integer code", [{ dock_error_status: 4.2 }]]
+		["missing state", [{ dock_error_status: 42 }]],
+		["a string code", [{ state: 8, dock_error_status: "42" }]],
+		["a boolean code", [{ state: 8, dock_error_status: true }]],
+		["an array code", [{ state: 8, dock_error_status: [42] }]],
+		["an unsafe integer", [{ state: 8, dock_error_status: Number.MAX_SAFE_INTEGER + 1 }]],
+		["a non-integer code", [{ state: 8, dock_error_status: 4.2 }]]
 	])("skips when the status response is %s", async (_label, response) => {
 		sendRequest.mockResolvedValueOnce(response);
+
+		expect(await vacuumFeatures.getCommandParams("resolve_error")).toBe(SKIP_COMMAND);
+	});
+
+	it("skips a status older than the last device report", async () => {
+		sendRequest.mockResolvedValueOnce([{ new_feature_info_str: (1n << 141n).toString(16) }]).mockResolvedValueOnce(["ok"]);
+		await vacuumFeatures.statusSync?.tick(0);
+		vacuumFeatures.statusSync?.observePoll({ state: 8, msg_seq: 35, dock_error_status: 0 });
+		sendRequest.mockResolvedValueOnce([{ state: 8, msg_seq: 34, dock_error_status: 42 }]);
+
+		expect(await vacuumFeatures.getCommandParams("resolve_error")).toBe(SKIP_COMMAND);
+	});
+
+	it("skips when a dock status report overtakes the request", async () => {
+		sendRequest.mockResolvedValueOnce([{ new_feature_info_str: (1n << 141n).toString(16) }]).mockResolvedValueOnce(["ok"]);
+		await vacuumFeatures.statusSync?.tick(0);
+		vacuumFeatures.statusSync?.observePoll({ state: 8, msg_seq: 34 });
+		sendRequest.mockImplementationOnce(async () => {
+			await vacuumFeatures.receiveStatusReport({ get_status: { msg_id: 1, msg_seq: 35, dock_error_status: 0 } }, { seq: 11 });
+			return [{ state: 8, dock_error_status: 42 }];
+		});
 
 		expect(await vacuumFeatures.getCommandParams("resolve_error")).toBe(SKIP_COMMAND);
 	});
