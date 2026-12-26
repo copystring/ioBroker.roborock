@@ -70,6 +70,10 @@ const TYPES = {
 	CURTAIN: 59,
 	/** Block 60: missed-cleaning areas (漏扫的区域). From app workermapparser.jx type "missZone". */
 	MISS_ZONE: 60,
+	CLEAN_ERR_PT: 61,
+	DOORSILL_MAT: 62,
+	ROOM_ZONES: 63,
+	REPLENISH_ZONES: 64,
 };
 const TYPES_REVERSE = Object.fromEntries(Object.entries(TYPES).map(([key, value]) => [value, key]));
 const OFFSETS = {
@@ -176,6 +180,10 @@ export interface ParsedMapData {
 	EXT_ZONES?: any[];
 	PATROL?: any[];
 	PET_PATROL?: any[];
+	CLEAN_ERR_PT?: number[][];
+	DOORSILL_MAT?: number[][];
+	ROOM_ZONES?: number[][];
+	REPLENISH_ZONES?: number[][];
 }
 
 export class MapParser {
@@ -240,6 +248,10 @@ export class MapParser {
 			const hlength = buf.readUInt16LE(dataPosition + OFFSETS.HLENGTH);
 			const length = buf.readUInt32LE(dataPosition + OFFSETS.LENGTH);
 
+			if (hlength < OFFSETS.LENGTH + 4) {
+				this.adapter.rLog("MapManager", null, "Warn", "1.0", undefined, `Invalid header length ${hlength} for block type ${type}. Stopping parse.`, "warn");
+				break;
+			}
 			if (dataPosition + hlength + length > buf.length) {
 				this.adapter.rLog("MapManager", null, "Warn", "1.0", undefined, `Block (Type ${type}) claims to be larger than buffer. Stopping parse.`, "warn");
 				break;
@@ -440,6 +452,24 @@ export class MapParser {
 							result[typeName] = zones;
 							break;
 						}
+						case TYPES.CLEAN_ERR_PT:
+							// Two metadata fields followed by x and y in millimetres.
+							result[typeName] = this.readCountedRecords(blockBuffer, hlength, 8, record => this.readUInt16LE(record, 0, 0, 4));
+							break;
+						case TYPES.DOORSILL_MAT:
+							result[typeName] = this.readCountedRecords(blockBuffer, hlength, 24, record => {
+								const mat = this.readUInt16LE(record, 0, 0, 12);
+								if (record.length > 24) mat.push(record.readUInt16LE(24));
+								return mat;
+							});
+							break;
+						case TYPES.ROOM_ZONES:
+						case TYPES.REPLENISH_ZONES:
+							result[typeName] = this.readCountedRecords(blockBuffer, hlength, 20, record => [
+								record.readUInt32LE(0),
+								...this.readUInt16LE(record, 4, 0, 8),
+							]);
+							break;
 						case TYPES.UNKNOWN_35:
 						case TYPES.UNKNOWN_40:
 						case TYPES.UNKNOWN_56:
@@ -791,6 +821,24 @@ export class MapParser {
 			]);
 		}
 		return data;
+	}
+
+	// The app derives the stride from the payload size, including any per-record extensions.
+	private readCountedRecords(block: Buffer, headerLength: number, minSize: number, read: (record: Buffer) => number[]): number[][] {
+		if (headerLength < OFFSETS.TYPE_COUNT + 4) throw new RangeError("Missing map record count");
+		const count = this.getCount(block);
+		if (count === 0) {
+			if (block.length !== headerLength) throw new RangeError("Unexpected payload for empty map block");
+			return [];
+		}
+		const stride = (block.length - headerLength) / count;
+		if (!Number.isInteger(stride) || stride < minSize) throw new RangeError("Invalid map record size");
+
+		const records: number[][] = [];
+		for (let offset = headerLength; offset < block.length; offset += stride) {
+			records.push(read(block.subarray(offset, offset + stride)));
+		}
+		return records;
 	}
 
 	private getTidyZones(buf: Buffer, offset: number, length: number): any[] {
