@@ -99,6 +99,10 @@ The callback returns `{ result: "ok" }` only after status processing, or `{ erro
 	Placeholder for the next version (at the beginning of the line):
 	### **WORK IN PROGRESS**
 -->
+### **WORK IN PROGRESS**
+
+* (ticaki) Vacuum robots using 1.0 or L01 apply pushed states immediately and reject delayed status updates. Devices advertising IOTBaseMsg can also report status changes between polls.
+
 ### 0.8.0 (2026-10-11)
 
 * (copystring) Added Roborock Q7 Pro support for maps, status and consumables.

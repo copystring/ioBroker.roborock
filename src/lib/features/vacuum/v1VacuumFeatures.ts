@@ -1,5 +1,7 @@
 import { withStatusRefreshDeadline } from "../statusRefreshDeadline";
 import { normalizeStatusResponse } from "../statusResponse";
+import { FrameOrder, isAfter, type FrameMark, type FramePosition, type FrameVerdict, type RequestObserver } from "../../frameOrder";
+import { isClassicV1, V1StatusSync } from "../../v1StatusSync";
 import PQueue from "p-queue";
 import { BaseDeviceFeatures, DeviceModelConfig, FeatureDependencies } from "../baseDeviceFeatures";
 import { Feature } from "../features.enum";
@@ -38,6 +40,54 @@ export const DEFAULT_PROFILE: VacuumProfile = {
 	},
 };
 
+/** One get_status request: when it was sent and which frame answered it. */
+class StatusSample implements RequestObserver {
+	private stateMark?: FrameMark;
+	private statusMark?: FrameMark;
+	private frame?: FramePosition;
+	private checks: readonly FramePosition[] = [];
+
+	constructor(private readonly stateOrder: FrameOrder, private readonly statusOrder: FrameOrder) {}
+
+	public onSend(): void {
+		this.stateMark = this.stateOrder.mark();
+		this.statusMark = this.statusOrder.mark();
+		this.checks = this.stateOrder.openChecks();
+	}
+
+	public onResponse(frame: FramePosition): void {
+		this.frame = frame;
+		// Of the pushes that came in the meantime it only explains those the device sent before it.
+		const explained = this.stateOrder.openChecks().filter(push => isAfter(frame.seq, push.seq));
+		this.checks = [...this.checks, ...explained];
+	}
+
+	public startsNewStatusEpoch(): boolean {
+		return !!this.frame && !!this.statusMark && this.statusMark.epoch === this.statusOrder.mark()?.epoch &&
+			!isAfter(this.frame.seq, this.statusMark.seq);
+	}
+
+	public acceptState(): boolean {
+		if (!this.frame) return true;
+		const current = this.stateOrder.mark();
+		if (this.stateMark && current && this.stateMark.epoch !== current.epoch) {
+			// The reply may have been produced on either side of the reboot.
+			if (isAfter(this.frame.seq, current.seq)) this.stateOrder.addCheck(this.frame);
+			return false;
+		}
+		return this.stateOrder.accept(this.frame, this.stateMark) === "newer";
+	}
+
+	public acceptStatus(): boolean {
+		return !this.frame || this.statusOrder.accept(this.frame, this.statusMark) === "newer";
+	}
+
+	/** Also closes the checks after a failed request, otherwise it would be repeated every second. The next regular poll makes up for it. */
+	public finish(): void {
+		this.stateOrder.closeChecks(this.checks);
+	}
+}
+
 export class V1VacuumFeatures extends BaseDeviceFeatures {
 	private static readonly autoEmptyDockStartCommand = "app_start_collect_dust";
 
@@ -49,8 +99,18 @@ export class V1VacuumFeatures extends BaseDeviceFeatures {
 
 	protected mapService: V1MapService;
 
+	public readonly statusSync?: V1StatusSync;
+	private readonly stateOrder = new FrameOrder();
+	private readonly statusOrder = new FrameOrder();
+	private stateWrites: Promise<void> = Promise.resolve();
+	private statusWrites: Promise<void> = Promise.resolve();
+
 	constructor(dependencies: FeatureDependencies, duid: string, robotModel: string, config: DeviceModelConfig = { staticFeatures: [] }, profile: VacuumProfile = DEFAULT_PROFILE) {
 		super(dependencies, duid, robotModel, config);
+		if (isClassicV1(dependencies.advertisedPv)) {
+			this.statusSync = new V1StatusSync((method, params, signal) =>
+				dependencies.adapter.requestsHandler.sendRequest(duid, method, params, { signal, retries: 0 }));
+		}
 
 		// Deep clone profile to avoid mutating shared static objects
 		this.profile = structuredClone(profile);
@@ -796,9 +856,11 @@ export class V1VacuumFeatures extends BaseDeviceFeatures {
 	}
 
 	public override async updateStatus(signal?: AbortSignal): Promise<void> {
+		const sample = this.statusSync ? new StatusSample(this.stateOrder, this.statusOrder) : undefined;
 		try {
-			const result = signal
-				? await this.deps.adapter.requestsHandler.sendRequest(this.duid, "get_prop", ["get_status"], { signal, retries: 0 })
+			const options = { ...(signal && { signal, retries: 0 }), ...(sample && { observer: sample }) };
+			const result = Object.keys(options).length > 0
+				? await this.deps.adapter.requestsHandler.sendRequest(this.duid, "get_prop", ["get_status"], options)
 				: await this.deps.adapter.requestsHandler.sendRequest(this.duid, "get_prop", ["get_status"]);
 			signal?.throwIfAborted();
 			const statusData = normalizeStatusResponse(result, "state");
@@ -808,13 +870,15 @@ export class V1VacuumFeatures extends BaseDeviceFeatures {
 					await this.detectAndApplyRuntimeFeatures(statusData);
 				}
 				signal?.throwIfAborted();
-				await this.processStatus(statusData);
+				await (sample ? this.processOrderedStatus(statusData, sample) : this.processStatus(statusData));
 				const c = await this.deps.adapter.getStateAsync(`Devices.${this.duid}.cleaningInfo.clean_count`);
 				this.deps.adapter.rLog("System", this.duid, "Debug", "1.0", undefined, `status=${statusData.state ?? "?"}, clean_count=${c?.val ?? "?"}`, "debug");
 			}
 		} catch (e: any) {
 			this.deps.adapter.rLog("System", this.duid, "Warn", undefined, undefined, `Failed to update status: ${e.message}`, "warn");
 			throw e;
+		} finally {
+			sample?.finish();
 		}
 	}
 
@@ -846,6 +910,66 @@ export class V1VacuumFeatures extends BaseDeviceFeatures {
 		}
 	}
 
+	public override async receiveStatusReport(raw: unknown, frame: FramePosition): Promise<void> {
+		if (!this.statusSync || !Number.isInteger(frame.seq)) return;
+		const last = this.statusOrder.mark();
+		if (last && !isAfter(frame.seq, last.seq)) return;
+		const update = this.statusSync.receive(raw);
+		if (!update) return;
+		this.statusOrder.accept(frame);
+		const { state, ...rest } = update;
+		const writes = [this.enqueueStatus(rest)];
+		if (state !== undefined && this.stateOrder.accept(frame) === "newer") writes.push(this.writeState(state));
+		await Promise.all(writes);
+	}
+
+	private enqueueStatus(fields: Record<string, unknown>): Promise<void> {
+		const write = this.statusWrites.then(() => this.processStatus(fields));
+		this.statusWrites = write.catch(() => {});
+		return write;
+	}
+
+	public override acceptPushedState(frame: FramePosition): FrameVerdict {
+		if (!this.statusSync || !Number.isInteger(frame.seq)) return "unclear";
+		const verdict = this.stateOrder.accept(frame);
+		if (verdict === "older") this.stateOrder.addCheck(frame);
+		return verdict;
+	}
+
+	public override needsStatusCheck(): boolean {
+		return this.stateOrder.openChecks().length > 0;
+	}
+
+	/** Writes one state after the other. setStateChanged reads before it writes, so parallel calls could leave the older value. */
+	public override writeState(state: unknown): Promise<void> {
+		const write = this.stateWrites.then(async () => {
+			const id = `Devices.${this.duid}.deviceStatus.state`;
+			await this.deps.ensureState(id, { type: "number", states: this.profile.mappings.state || VACUUM_CONSTANTS.stateCodes });
+			await this.deps.adapter.setStateChanged(id, { val: state as ioBroker.StateValue, ack: true });
+		});
+		this.stateWrites = write.catch(() => {});
+		return write;
+	}
+
+	/** Processes a get_status response, without the parts that are older than what is already known. */
+	private async processOrderedStatus(status: Record<string, unknown>, sample: StatusSample): Promise<void> {
+		const { state, ...rest } = status;
+		const writes: Promise<void>[] = [];
+
+		// Accepting and queueing must not be separated by an await, otherwise a newer push could get in between.
+		const newEpoch = sample.startsNewStatusEpoch();
+		if (!newEpoch && this.statusSync?.isStalePoll(status)) return;
+		const acceptState = sample.acceptState();
+		const acceptStatus = sample.acceptStatus();
+		if (newEpoch) this.statusSync?.reset(true);
+		if (acceptState) writes.push(this.writeState(state));
+		if (acceptStatus) {
+			this.statusSync?.observePoll(status);
+			writes.push(this.enqueueStatus(rest));
+		}
+		await Promise.all(writes);
+	}
+
 	public async processStatus(status: any): Promise<void> {
     	const validStatus = status || {};
 		const localizedErrorStates = getLocalizedErrorStates(this.deps.adapter.translationManager);
@@ -857,10 +981,7 @@ export class V1VacuumFeatures extends BaseDeviceFeatures {
 
     	// Define property processing map
     	const processors: Record<string, (val: any) => Promise<void>> = {
-    		state: async (val) => {
-    			await this.deps.ensureState(`Devices.${this.duid}.deviceStatus.state`, { type: "number", states: this.profile.mappings.state || VACUUM_CONSTANTS.stateCodes });
-    			await this.deps.adapter.setStateChanged(`Devices.${this.duid}.deviceStatus.state`, { val, ack: true });
-    		},
+    		state: (val) => this.writeState(val),
     		error_code: async (val) => {
 				await this.deps.ensureState(`Devices.${this.duid}.deviceStatus.error_code`, { type: "number", states: this.profile.mappings.error_code || localizedErrorStates });
     			await this.deps.adapter.setStateChanged(`Devices.${this.duid}.deviceStatus.error_code`, { val, ack: true });
