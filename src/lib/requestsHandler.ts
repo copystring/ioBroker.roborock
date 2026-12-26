@@ -3,6 +3,7 @@ import type { Roborock } from "../main";
 import { Q10CommandHandler } from "./b01/q10/Q10CommandHandler";
 import { isConnectivityLikeError } from "./errorUtils";
 import type { BaseDeviceFeatures } from "./features/baseDeviceFeatures";
+import type { FramePosition, RequestObserver } from "./frameOrder";
 import { messageParser } from "./messageParser";
 
 const REQUEST_TIMEOUT = 10000;
@@ -105,6 +106,7 @@ export class RoborockRequest {
 	public startTime: number = 0;
 	public binaryType: "photo" | "map" | undefined;
 	public sentConnectionType: "MQTT" | "TCP" | undefined;
+	public observer?: RequestObserver;
 	timeoutTimer: ioBroker.Timeout | undefined;
 	private readonly publishAbort = new AbortController();
 	private awaitingPublish = false;
@@ -208,7 +210,7 @@ export class RoborockRequest {
 		const connectionType = (protocol == 101) ? "MQTT" : "TCP";
 		this.sentConnectionType = connectionType;
 
-		const reduceLog = this.method === "get_clean_summary" || this.method === "service.get_record_list" || this.method === "get_photo";
+		const reduceLog = this.method === "app_get_init_status" || this.method === "get_clean_summary" || this.method === "service.get_record_list" || this.method === "get_photo";
 		const paramsStr = this.params != null ? JSON.stringify(this.params) : "";
 		const logParams = reduceLog
 			? (paramsStr ? ` | Params (${paramsStr.length < 1024 ? `${paramsStr.length}b` : `${(paramsStr.length / 1024).toFixed(1)} KB`})` : "")
@@ -273,6 +275,7 @@ export class RoborockRequest {
 		// --- Start Precision Timer NOW ---
 		// We start the timer only when the message is about to touch the wire.
 		this.startTime = Date.now();
+		this.observer?.onSend();
 		this.timeoutTimer = this.adapter.setTimeout(() => {
 			const runDuration = Date.now() - this.startTime;
 			this.adapter.rLog("System", this.duid, "Debug", "Lifecycle", undefined, `[Task ${this.messageID}] TIMEOUT (${this.method}) after ${runDuration}ms | limit: ${this.timeout}ms`, "debug");
@@ -375,6 +378,8 @@ export class requestsHandler {
 	}
 
 	private static readonly POLL_METHODS = [
+		"app_get_init_status",
+		"app_keep_alive",
 		"get_prop",
 		"prop.get",
 		"get_consumable",
@@ -467,7 +472,7 @@ export class requestsHandler {
 		promise.catch(() => {});
 	}
 
-	async sendRequest(duid: string, method: string, params: unknown, options: { priority?: number; timeout?: number; signal?: AbortSignal; retries?: number } = {}) {
+	async sendRequest(duid: string, method: string, params: unknown, options: { priority?: number; timeout?: number; signal?: AbortSignal; retries?: number; observer?: RequestObserver } = {}) {
 		options.signal?.throwIfAborted();
 		const version = await this.adapter.getDeviceProtocolVersion(duid);
 		options.signal?.throwIfAborted();
@@ -499,6 +504,7 @@ export class requestsHandler {
 
 		const attempt = async (retryCount: number): Promise<unknown> => {
 			const req = new RoborockRequest(this, duid, method, params, manager, queueName, version, timeout);
+			req.observer = options.observer;
 			if (method === "get_photo") {
 				req.binaryType = "photo";
 			} else if (method === "get_map_v1" || method === "get_clean_record_map") {
@@ -618,9 +624,10 @@ export class requestsHandler {
 		);
 	}
 
-	public resolvePendingRequest(messageID: number, result: unknown, protocol?: unknown, duid?: string, connectionType: string = "Unknown", version?: string): void {
+	public resolvePendingRequest(messageID: number, result: unknown, protocol?: unknown, duid?: string, connectionType: string = "Unknown", version?: string, frame?: FramePosition): void {
 		const req = this.adapter.pendingRequests.get(messageID);
 		if (req) {
+			if (frame && req instanceof RoborockRequest) req.observer?.onResponse(frame);
 			const reqDuid = (req as any).duid || (duid || "unknown");
 			const method = (req as any).method || "";
 

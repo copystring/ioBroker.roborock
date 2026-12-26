@@ -1,10 +1,11 @@
 // src/lib/DeviceManager.ts
 
 import type { Roborock } from "../main";
+import type { Device } from "./httpApi";
 // Import BaseDeviceFeatures value
 import { BaseDeviceFeatures, FeatureDependencies } from "./features/baseDeviceFeatures";
 import { FallbackBaseFeatures, FallbackVacuumFeatures } from "./features/fallbackFeatures";
-import { DEFAULT_PROFILE, VacuumProfile } from "./features/vacuum/v1VacuumFeatures";
+import { DEFAULT_PROFILE, VacuumProfile, V1VacuumFeatures } from "./features/vacuum/v1VacuumFeatures";
 
 import { ProductHelper } from "./productHelper";
 import { Feature } from "./features/features.enum";
@@ -19,8 +20,11 @@ import "./features/washer/ZeoOneFeatures";
 
 import { Q7VacuumFeatures } from "./features/vacuum/b01/Q7VacuumFeatures";
 import { Q10VacuumFeatures } from "./features/vacuum/b01/Q10VacuumFeatures";
-function createFeaturesForModel(adapter: Roborock, duid: string, robotModel: string, productCategory: string | null, protocolVersion: string | null): BaseDeviceFeatures {
+import type { FramePosition } from "./frameOrder";
+function createFeaturesForModel(adapter: Roborock, device: Device, robotModel: string, productCategory: string | null, protocolVersion: string | null): BaseDeviceFeatures {
+	const { duid, pv } = device;
 	const dependencies: FeatureDependencies = {
+		advertisedPv: pv,
 		adapter: adapter,
 		config: adapter.config,
 		http_api: adapter.http_api,
@@ -149,7 +153,7 @@ export class DeviceManager {
 					}
 
 					const version = await this.adapter.getDeviceProtocolVersion(duid);
-					const handler = createFeaturesForModel(this.adapter, duid, model, category, version);
+					const handler = createFeaturesForModel(this.adapter, device, model, category, version);
 
 					// Store handler and initialize
 					this.deviceFeatureHandlers.set(duid, handler);
@@ -242,6 +246,7 @@ export class DeviceManager {
 	// Track previous state
 	private lastStateCode = new Map<string, number>();
 	private skipPollUntilNextHomeData = new Set<string>(); // cleared each slow tick
+	private requestedPolls = new Set<string>(); // devices that reported a new state themselves
 
 	/**
 	 * Get current state code. V1 uses deviceStatus.state, B01 uses deviceStatus.status.
@@ -279,6 +284,30 @@ export class DeviceManager {
 	/** Parked/docked: fetch history only then (cloud has new record). 4 = docked, 8 = Charging, 100 = Fully Charged. */
 	private isParkedState(stateCode: number): boolean {
 		return isB01ParkedState(stateCode);
+	}
+
+	/**
+	 * Handles a state that the device reports by itself. A new state is polled on the next tick instead
+	 * of the next slow tick, because the push does not contain the other status values. The state itself
+	 * is written at once if the handler can tell that it is newer than the last known one.
+	 */
+	public async handlePushedState(duid: string, stateCode: number, frame: FramePosition): Promise<void> {
+		const handler = this.deviceFeatureHandlers.get(duid);
+		const verdict = handler?.acceptPushedState?.(frame) ?? "unclear";
+		if (verdict === "duplicate") return;
+		this.skipPollUntilNextHomeData.delete(duid); // the device is reachable again
+		if (verdict === "older") return; // checked with the next poll, see needsStatusCheck
+
+		if (this.lastStateCode.get(duid) !== stateCode) this.requestedPolls.add(duid);
+		if (verdict === "newer") {
+			await handler?.writeState(stateCode).catch((e: unknown) => this.adapter.catchError(e, "handlePushedState", duid));
+		}
+	}
+
+	public resetStatusSync(): void {
+		for (const handler of this.deviceFeatureHandlers.values()) {
+			if (handler instanceof V1VacuumFeatures) handler.statusSync?.reset();
+		}
 	}
 
 	/** Starts polling. updateInterval (UI) drives everything except TCP; TCP keepalive is fixed 30s. */
@@ -327,7 +356,12 @@ export class DeviceManager {
 				const lastState = this.lastStateCode.get(duid) || 0;
 				const isActive = this.isActiveState(lastState);
 				const isFastTick = (mainUpdateCount % 2 === 0);
-				const shouldPoll = isSlowTick || (isActive && isFastTick);
+				const isRequested = this.requestedPolls.has(duid) || handler.needsStatusCheck?.();
+				const sync = handler instanceof V1VacuumFeatures ? handler.statusSync : undefined;
+				const now = Date.now();
+				if (sync && device.online && this.adapter.mqtt_api?.isConnected()) void sync.tick(now);
+				const fastPoll = isActive && isFastTick;
+				const shouldPoll = isSlowTick || isRequested || (sync?.pollDue(now, fastPoll) ?? fastPoll);
 
 				if (!shouldPoll) continue;
 
@@ -336,13 +370,15 @@ export class DeviceManager {
 						await this.adapter.updateDeviceInfo(duid, cloudDevices);
 						await this.updateHomeDataDeviceStatus(duid, cloudDevices);
 					}
-					if (!device.online) continue;
+					// A push proves that the device is online, the cloud data may be up to one slow tick old.
+					if (!device.online && !isRequested) continue;
 					const version = await this.adapter.getDeviceProtocolVersion(duid);
 					if (this.pollingDevices.has(duid)) {
 						this.adapter.rLog("System", duid, "Debug", version, undefined, "Skipping poll because previous poll is still running.", "debug");
 						continue;
 					}
 
+					this.requestedPolls.delete(duid);
 					this.pollingDevices.add(duid);
 					try {
 						switch (version) {
@@ -497,13 +533,15 @@ export class DeviceManager {
 			await handler.updateCleanSummary().catch((e: unknown) => this.adapter.catchError(e, "updateCleanSummary", duid));
 		}
 
-		this.lastStateCode.set(duid, currentState);
+		// A state pushed during the poll is newer than currentState and must stay.
+		if ((this.lastStateCode.get(duid) || 0) === lastState) this.lastStateCode.set(duid, currentState);
 	}
 
 	/**
 	 * Stops polling.
 	 */
 	public stopPolling(): void {
+		this.resetStatusSync();
 		if (this.mainUpdateInterval) {
 			// Cast to any for ioBroker interval
 			this.adapter.clearInterval(this.mainUpdateInterval as any);
