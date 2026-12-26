@@ -1,10 +1,11 @@
 // src/lib/DeviceManager.ts
 
 import type { Roborock } from "../main";
+import type { Device } from "./httpApi";
 // Import BaseDeviceFeatures value
 import { BaseDeviceFeatures, FeatureDependencies } from "./features/baseDeviceFeatures";
 import { FallbackBaseFeatures, FallbackVacuumFeatures } from "./features/fallbackFeatures";
-import { DEFAULT_PROFILE, VacuumProfile } from "./features/vacuum/v1VacuumFeatures";
+import { DEFAULT_PROFILE, VacuumProfile, V1VacuumFeatures } from "./features/vacuum/v1VacuumFeatures";
 
 import { ProductHelper } from "./productHelper";
 import { Feature } from "./features/features.enum";
@@ -20,8 +21,10 @@ import "./features/washer/ZeoOneFeatures";
 import { Q7VacuumFeatures } from "./features/vacuum/b01/Q7VacuumFeatures";
 import { Q10VacuumFeatures } from "./features/vacuum/b01/Q10VacuumFeatures";
 import type { FramePosition } from "./frameOrder";
-function createFeaturesForModel(adapter: Roborock, duid: string, robotModel: string, productCategory: string | null, protocolVersion: string | null): BaseDeviceFeatures {
+function createFeaturesForModel(adapter: Roborock, device: Device, robotModel: string, productCategory: string | null, protocolVersion: string | null): BaseDeviceFeatures {
+	const { duid, pv } = device;
 	const dependencies: FeatureDependencies = {
+		advertisedPv: pv,
 		adapter: adapter,
 		config: adapter.config,
 		http_api: adapter.http_api,
@@ -150,7 +153,7 @@ export class DeviceManager {
 					}
 
 					const version = await this.adapter.getDeviceProtocolVersion(duid);
-					const handler = createFeaturesForModel(this.adapter, duid, model, category, version);
+					const handler = createFeaturesForModel(this.adapter, device, model, category, version);
 
 					// Store handler and initialize
 					this.deviceFeatureHandlers.set(duid, handler);
@@ -301,6 +304,12 @@ export class DeviceManager {
 		}
 	}
 
+	public resetStatusSync(): void {
+		for (const handler of this.deviceFeatureHandlers.values()) {
+			if (handler instanceof V1VacuumFeatures) handler.statusSync?.reset();
+		}
+	}
+
 	/** Starts polling. updateInterval (UI) drives everything except TCP; TCP keepalive is fixed 30s. */
 	public startPolling(): void {
 		if (this.mainUpdateInterval) return;
@@ -348,7 +357,11 @@ export class DeviceManager {
 				const isActive = this.isActiveState(lastState);
 				const isFastTick = (mainUpdateCount % 2 === 0);
 				const isRequested = this.requestedPolls.has(duid) || handler.needsStatusCheck?.();
-				const shouldPoll = isSlowTick || (isActive && isFastTick) || isRequested;
+				const sync = handler instanceof V1VacuumFeatures ? handler.statusSync : undefined;
+				const now = Date.now();
+				if (sync && device.online && this.adapter.mqtt_api?.isConnected()) void sync.tick(now);
+				const fastPoll = isActive && isFastTick;
+				const shouldPoll = isSlowTick || isRequested || (sync?.pollDue(now, fastPoll) ?? fastPoll);
 
 				if (!shouldPoll) continue;
 
@@ -528,6 +541,7 @@ export class DeviceManager {
 	 * Stops polling.
 	 */
 	public stopPolling(): void {
+		this.resetStatusSync();
 		if (this.mainUpdateInterval) {
 			// Cast to any for ioBroker interval
 			this.adapter.clearInterval(this.mainUpdateInterval as any);

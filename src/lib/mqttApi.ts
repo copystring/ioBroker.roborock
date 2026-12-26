@@ -11,6 +11,7 @@ import { MapDecryptor as B01MapDecryptor } from "./map/b01/MapDecryptor";
 import { ROBOROCK_PROTO_STR } from "./map/b01/roborock_proto";
 import { B01ChunkAssembler } from "./B01ChunkAssembler";
 import { PhotoManager } from "./PhotoManager";
+import { isClassicV1 } from "./v1StatusSync";
 import type { FramePosition } from "./frameOrder";
 
 let cachedB01RobotMapType: protobuf.Type | null = null;
@@ -170,6 +171,7 @@ export class mqtt_api {
 	private setConnected(connected: boolean): void {
 		if (this.connected === connected) return;
 		this.connected = connected;
+		if (!connected) this.adapter.deviceManager?.resetStatusSync?.();
 		this.adapter.rLog("MQTT", null, "Info", undefined, undefined, connected ? "MQTT subscription active." : "MQTT subscription offline.", "info");
 		this.adapter.onMqttConnectionChange(connected);
 	}
@@ -442,7 +444,13 @@ export class mqtt_api {
 
 			// V1 devices report a new state by themselves: { dps: { "121": <state> } }
 			const pushedState = parsed.dps?.["121"];
-			if (data.version === "1.0" && typeof pushedState === "number") {
+			const hasReport = isClassicV1(data.version) && parsed.dps?.["142"] !== undefined;
+			if (hasReport) {
+				await handler?.receiveStatusReport?.(parsed.dps["142"], data).catch(() => {
+					this.adapter.rLog("MQTT", duid, "<-", data.version, String(data.protocol), "Failed to apply status report", "warn");
+				});
+			}
+			if (isClassicV1(data.version) && typeof pushedState === "number") {
 				await this.adapter.deviceManager.handlePushedState(duid, pushedState, data);
 			}
 
@@ -456,7 +464,7 @@ export class mqtt_api {
 				handledByQ10 = await this.q10DpDispatcher.dispatchProtocol102(duid, parsed, dps102, q10Processor);
 			}
 
-			if (!pendingRequest && !this.adapter.requestsHandler.isRequestRecentlyFinished(dps102.id) && !handledByQ10) {
+			if (!pendingRequest && !this.adapter.requestsHandler.isRequestRecentlyFinished(dps102.id) && !handledByQ10 && !hasReport) {
 				const version = data.version || await this.adapter.getDeviceProtocolVersion(duid).catch(() => "1.0");
 				this.adapter.rLog("MQTT", duid, "<-", version, String(data.protocol), payloadStr, "debug");
 			}

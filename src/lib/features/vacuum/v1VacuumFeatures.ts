@@ -1,6 +1,7 @@
 import { withStatusRefreshDeadline } from "../statusRefreshDeadline";
 import { normalizeStatusResponse } from "../statusResponse";
 import { FrameOrder, isAfter, type FrameMark, type FramePosition, type FrameVerdict, type RequestObserver } from "../../frameOrder";
+import { isClassicV1, V1StatusSync } from "../../v1StatusSync";
 import PQueue from "p-queue";
 import { BaseDeviceFeatures, DeviceModelConfig, FeatureDependencies } from "../baseDeviceFeatures";
 import { Feature } from "../features.enum";
@@ -61,8 +62,20 @@ class StatusSample implements RequestObserver {
 		this.checks = [...this.checks, ...explained];
 	}
 
+	public startsNewStatusEpoch(): boolean {
+		return !!this.frame && !!this.statusMark && this.statusMark.epoch === this.statusOrder.mark()?.epoch &&
+			!isAfter(this.frame.seq, this.statusMark.seq);
+	}
+
 	public acceptState(): boolean {
-		return !this.frame || this.stateOrder.accept(this.frame, this.stateMark) === "newer";
+		if (!this.frame) return true;
+		const current = this.stateOrder.mark();
+		if (this.stateMark && current && this.stateMark.epoch !== current.epoch) {
+			// The reply may have been produced on either side of the reboot.
+			if (isAfter(this.frame.seq, current.seq)) this.stateOrder.addCheck(this.frame);
+			return false;
+		}
+		return this.stateOrder.accept(this.frame, this.stateMark) === "newer";
 	}
 
 	public acceptStatus(): boolean {
@@ -86,8 +99,7 @@ export class V1VacuumFeatures extends BaseDeviceFeatures {
 
 	protected mapService: V1MapService;
 
-	/** Models on which pushes and responses verifiably share one frame counter over TCP and MQTT. */
-	private static readonly modelsWithSharedFrameCounter = new Set(["roborock.vacuum.a159"]);
+	public readonly statusSync?: V1StatusSync;
 	private readonly stateOrder = new FrameOrder();
 	private readonly statusOrder = new FrameOrder();
 	private stateWrites: Promise<void> = Promise.resolve();
@@ -95,6 +107,10 @@ export class V1VacuumFeatures extends BaseDeviceFeatures {
 
 	constructor(dependencies: FeatureDependencies, duid: string, robotModel: string, config: DeviceModelConfig = { staticFeatures: [] }, profile: VacuumProfile = DEFAULT_PROFILE) {
 		super(dependencies, duid, robotModel, config);
+		if (isClassicV1(dependencies.advertisedPv)) {
+			this.statusSync = new V1StatusSync((method, params, signal) =>
+				dependencies.adapter.requestsHandler.sendRequest(duid, method, params, { signal, retries: 0 }));
+		}
 
 		// Deep clone profile to avoid mutating shared static objects
 		this.profile = structuredClone(profile);
@@ -840,7 +856,7 @@ export class V1VacuumFeatures extends BaseDeviceFeatures {
 	}
 
 	public override async updateStatus(signal?: AbortSignal): Promise<void> {
-		const sample = this.hasSharedFrameCounter() ? new StatusSample(this.stateOrder, this.statusOrder) : undefined;
+		const sample = this.statusSync ? new StatusSample(this.stateOrder, this.statusOrder) : undefined;
 		try {
 			const options = { ...(signal && { signal, retries: 0 }), ...(sample && { observer: sample }) };
 			const result = Object.keys(options).length > 0
@@ -894,12 +910,27 @@ export class V1VacuumFeatures extends BaseDeviceFeatures {
 		}
 	}
 
-	private hasSharedFrameCounter(): boolean {
-		return V1VacuumFeatures.modelsWithSharedFrameCounter.has(this.robotModel);
+	public override async receiveStatusReport(raw: unknown, frame: FramePosition): Promise<void> {
+		if (!this.statusSync || !Number.isInteger(frame.seq)) return;
+		const last = this.statusOrder.mark();
+		if (last && !isAfter(frame.seq, last.seq)) return;
+		const update = this.statusSync.receive(raw);
+		if (!update) return;
+		this.statusOrder.accept(frame);
+		const { state, ...rest } = update;
+		const writes = [this.enqueueStatus(rest)];
+		if (state !== undefined && this.stateOrder.accept(frame) === "newer") writes.push(this.writeState(state));
+		await Promise.all(writes);
+	}
+
+	private enqueueStatus(fields: Record<string, unknown>): Promise<void> {
+		const write = this.statusWrites.then(() => this.processStatus(fields));
+		this.statusWrites = write.catch(() => {});
+		return write;
 	}
 
 	public override acceptPushedState(frame: FramePosition): FrameVerdict {
-		if (!this.hasSharedFrameCounter()) return "unclear";
+		if (!this.statusSync || !Number.isInteger(frame.seq)) return "unclear";
 		const verdict = this.stateOrder.accept(frame);
 		if (verdict === "older") this.stateOrder.addCheck(frame);
 		return verdict;
@@ -926,11 +957,15 @@ export class V1VacuumFeatures extends BaseDeviceFeatures {
 		const writes: Promise<void>[] = [];
 
 		// Accepting and queueing must not be separated by an await, otherwise a newer push could get in between.
-		if (sample.acceptState()) writes.push(this.writeState(state));
-		if (sample.acceptStatus()) {
-			const write = this.statusWrites.then(() => this.processStatus(rest));
-			this.statusWrites = write.catch(() => {});
-			writes.push(write);
+		const newEpoch = sample.startsNewStatusEpoch();
+		if (!newEpoch && this.statusSync?.isStalePoll(status)) return;
+		const acceptState = sample.acceptState();
+		const acceptStatus = sample.acceptStatus();
+		if (newEpoch) this.statusSync?.reset(true);
+		if (acceptState) writes.push(this.writeState(state));
+		if (acceptStatus) {
+			this.statusSync?.observePoll(status);
+			writes.push(this.enqueueStatus(rest));
 		}
 		await Promise.all(writes);
 	}

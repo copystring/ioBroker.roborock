@@ -18,7 +18,7 @@ class TestVacuum extends V1VacuumFeatures {
 	}
 }
 
-function setup(initialTransport: "TCP" | "MQTT", model = "roborock.vacuum.a159") {
+function setup(initialTransport: "TCP" | "MQTT", model = "roborock.vacuum.a159", pv: string | null = "1.0") {
 	let transport = initialTransport;
 	const states = new Map<string, unknown>();
 	const reads: Array<() => void> = [];
@@ -57,7 +57,7 @@ function setup(initialTransport: "TCP" | "MQTT", model = "roborock.vacuum.a159")
 	vi.spyOn(adapter.requestsHandler.messageParser, "buildPayload").mockResolvedValue("{}");
 	vi.spyOn(adapter.requestsHandler.messageParser, "buildRoborockMessage").mockResolvedValue(Buffer.from("frame"));
 
-	const vacuum = new TestVacuum({ adapter, config: {}, http_api: adapter.http_api, ensureState: async () => {}, ensureFolder: async () => {} } as never, DUID, model);
+	const vacuum = new TestVacuum({ adapter, advertisedPv: pv ?? undefined, config: {}, http_api: adapter.http_api, ensureState: async () => {}, ensureFolder: async () => {} } as never, DUID, model);
 	vi.spyOn(vacuum, "updateMap").mockResolvedValue(undefined);
 	const manager = new DeviceManager(adapter);
 	vi.spyOn(manager, "updateHomeDataDeviceStatus").mockResolvedValue(undefined);
@@ -109,6 +109,75 @@ describe.each(["TCP", "MQTT"] as const)("order of pushed states and %s responses
 	afterEach(() => {
 		vi.clearAllTimers();
 		vi.useRealTimers();
+	});
+
+	it("keeps classic updates for pv 1.0 with L01 pushes, msg_seq and no feature 141", async () => {
+		const { adapter, states, request, vacuum } = setup(transport, "roborock.vacuum.a147", "1.0");
+		const rpc = vi.spyOn(adapter.requestsHandler, "sendRequest").mockResolvedValueOnce([{ new_feature_info_str: "0" }]);
+		await vacuum.statusSync?.tick(0);
+		await vacuum.statusSync?.tick(180000);
+		expect(rpc).toHaveBeenCalledTimes(1);
+		expect(rpc.mock.calls[0][1]).toBe("app_get_init_status");
+		rpc.mockRestore();
+		await (await request())(10, { state: CHARGING, battery: 95, msg_seq: 31 });
+		await adapter.mqtt_api.handleDecodedMessage(DUID, {
+			version: "L01", protocol: 102, seq: 11, payload: Buffer.from(JSON.stringify({ dps: { 121: CLEANING } })),
+		});
+		expect(states.get(STATE)).toBe(CLEANING);
+	});
+
+	it("handles L01 and rejects a stale 142 after a newer poll", async () => {
+		const { adapter, states, request, vacuum } = setup(transport, "roborock.vacuum.a147", "L01");
+		const rpc = vi.spyOn(adapter.requestsHandler, "sendRequest")
+			.mockResolvedValueOnce([{ new_feature_info_str: (1n << 141n).toString(16) }]).mockResolvedValueOnce(["ok"]);
+		await vacuum.statusSync?.tick(0);
+		expect(rpc).toHaveBeenCalledTimes(2);
+		rpc.mockRestore();
+		const message = (seq: number, dps: object) => adapter.mqtt_api.handleDecodedMessage(DUID, {
+			version: "L01", protocol: 102, seq, payload: Buffer.from(JSON.stringify({ dps })),
+		});
+		await message(10, { 121: CLEANING });
+		expect(states.get(STATE)).toBe(CLEANING);
+		await (await request())(11, { state: CLEANING, battery: 95, msg_seq: 31 });
+		await message(12, { 142: { get_status: { msg_id: 1, msg_seq: 32, battery: 94 }, map_diff: {} } });
+		expect(states.get(BATTERY)).toBe(94);
+		await (await request())(13, { state: CHARGING, battery: 96, msg_seq: 34 });
+		await (await request())(14, { state: PAUSED, battery: 88, msg_seq: 32 });
+		await message(15, { 142: { get_status: { msg_id: 2, msg_seq: 33, battery: 93, state: PAUSED } } });
+		expect(states.get(STATE)).toBe(CHARGING);
+		expect(states.get(BATTERY)).toBe(96);
+		expect([...states.keys()].some(k => k.endsWith(".map_diff") || k.endsWith(".msg_id"))).toBe(false);
+	});
+
+	it("does not advance frame marks for polls with stale msg_seq", async () => {
+		const { adapter, states, request, vacuum } = setup(transport);
+		const rpc = vi.spyOn(adapter.requestsHandler, "sendRequest")
+			.mockResolvedValueOnce([{ new_feature_info_str: (1n << 141n).toString(16) }]).mockResolvedValueOnce(["ok"]);
+		await vacuum.statusSync?.tick(0);
+		rpc.mockRestore();
+		await (await request())(10, { state: CHARGING, battery: 95, msg_seq: 34 });
+		await (await request())(12, { state: PAUSED, battery: 90, msg_seq: 32 });
+		await vacuum.receiveStatusReport({ get_status: { msg_id: 1, msg_seq: 35, state: CLEANING, battery: 94 } }, { seq: 11 });
+		expect(states.get(STATE)).toBe(CLEANING);
+		expect(states.get(BATTERY)).toBe(94);
+	});
+
+	it("keeps the last report across MQTT disconnect while a poll is in flight", async () => {
+		const { adapter, manager, states, request, vacuum } = setup(transport);
+		const rpc = vi.spyOn(adapter.requestsHandler, "sendRequest")
+			.mockResolvedValueOnce([{ new_feature_info_str: (1n << 141n).toString(16) }]).mockResolvedValueOnce(["ok"]);
+		await vacuum.statusSync?.tick(0);
+		rpc.mockRestore();
+		await (await request())(9, { state: CHARGING, battery: 95, msg_seq: 31 });
+		const reply = await request();
+		await vacuum.receiveStatusReport({ get_status: { msg_id: 1, msg_seq: 35, state: CLEANING, battery: 94 } }, { seq: 10 });
+		manager.resetStatusSync();
+		await reply(11, { state: PAUSED, battery: 90, msg_seq: 32 });
+		expect(states.get(STATE)).toBe(CLEANING);
+		expect(states.get(BATTERY)).toBe(94);
+		await (await request())(1, { state: CHARGING, battery: 98, msg_seq: 1 });
+		expect(states.get(STATE)).toBe(CHARGING);
+		expect(states.get(BATTERY)).toBe(98);
 	});
 
 	it("writes a pushed state at once and requests one poll", async () => {
@@ -270,8 +339,30 @@ describe.each(["TCP", "MQTT"] as const)("order of pushed states and %s responses
 		expect(states.get(STATE)).toBe(CLEANING);
 	});
 
-	it("only polls after a push on a model whose counter was not tested", async () => {
-		const { states, request, push, pollRequested } = setup(transport, "roborock.vacuum.a70");
+	it("uses advertised pv 1.0 regardless of model", async () => {
+		const { adapter, states, push } = setup(transport, "roborock.vacuum.a147");
+		const getDevices = vi.spyOn(adapter.http_api, "getDevices");
+		await push(11, CLEANING);
+		expect(getDevices).not.toHaveBeenCalled();
+		expect(states.get(STATE)).toBe(CLEANING);
+	});
+
+	it("rechecks a high reply sent against a previous epoch without writing it", async () => {
+		const { states, request, checkRequested } = setup(transport);
+		await (await request())(17000, { state: CLEANING, battery: 90 });
+		const late = await request();
+		await (await request())(6, { state: CHARGING, battery: 92 });
+		await late(17001, { state: PAUSED, battery: 91 });
+		expect(states.get(STATE)).toBe(CHARGING);
+		expect(states.get(BATTERY)).toBe(92);
+		expect(checkRequested()).toBe(true);
+		await (await request())(8, { state: CLEANING, battery: 93 });
+		expect(checkRequested()).toBe(false);
+		expect(states.get(STATE)).toBe(CLEANING);
+	});
+
+	it("only polls if the advertised pv is missing", async () => {
+		const { states, request, push, pollRequested } = setup(transport, "roborock.vacuum.a159", null);
 		await (await request())(10, { state: CHARGING, battery: 90 });
 		await push(11, CLEANING);
 		expect(states.get(STATE)).toBe(CHARGING);
@@ -301,7 +392,10 @@ describe("poll after pushes", () => {
 	});
 
 	it("combines several checks into one poll", async () => {
-		const { vacuum, manager, request, push } = setup("TCP");
+		const { adapter, vacuum, manager, request, push } = setup("TCP");
+		const discovery = vi.spyOn(adapter.requestsHandler, "sendRequest").mockResolvedValueOnce([{ new_feature_info_str: "0" }]);
+		await vacuum.statusSync?.tick(0);
+		discovery.mockRestore();
 		vi.spyOn(vacuum, "updateCleanSummary").mockResolvedValue(undefined);
 		await (await request())(17000, { state: CHARGING, battery: 90 });
 		const updateStatus = vi.spyOn(vacuum, "updateStatus").mockResolvedValue(undefined);

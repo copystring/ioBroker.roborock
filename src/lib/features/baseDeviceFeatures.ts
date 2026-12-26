@@ -42,6 +42,8 @@ export type FeatureClassConstructor = new (_dependencies: FeatureDependencies, _
  * Dependencies injected into feature classes.
  */
 export interface FeatureDependencies {
+	/** Device metadata, independent of the negotiated LAN protocol. */
+	readonly advertisedPv?: string;
 	adapter: Roborock;
 	config: Roborock["config"];
 	http_api: Roborock["http_api"];
@@ -577,7 +579,10 @@ export abstract class BaseDeviceFeatures {
 		return false;
 	}
 
+	public receiveStatusReport?(raw: unknown, frame: FramePosition): Promise<void>;
+
 	/** Decides about a state that the device pushed. Only a "newer" one may be written. */
+
 	public acceptPushedState(_frame: FramePosition): FrameVerdict {
 		return "unclear";
 	}

@@ -52,8 +52,9 @@ export class FrameOrder {
 			this.last = frame.seq;
 			return "newer";
 		}
-		// A mark of an earlier epoch says nothing about the current one.
-		if (mark && mark.epoch === this.epoch && !isAfter(frame.seq, mark.seq)) {
+		// A request sent before the reset cannot establish freshness in this epoch.
+		if (mark && mark.epoch !== this.epoch) return "older";
+		if (mark && !isAfter(frame.seq, mark.seq)) {
 			this.epoch++;
 			this.last = frame.seq;
 			return "newer";

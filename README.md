@@ -101,8 +101,7 @@ The callback returns `{ result: "ok" }` only after status processing, or `{ erro
 -->
 ### **WORK IN PROGRESS**
 
-* (ticaki) V1 robots are polled immediately when they report a new state, instead of waiting for the next regular update.
-* (ticaki) Qrevo Curv: a reported state is written at once, and delayed older messages no longer overwrite a newer state.
+* (ticaki) Vacuum robots using 1.0 or L01 apply pushed states immediately and reject delayed status updates. Devices advertising IOTBaseMsg can also report status changes between polls.
 
 ### 0.8.0 (2026-10-11)
 

@@ -46,7 +46,9 @@ describe("FrameOrder", () => {
 		const mark = order.mark();
 		expect(order.accept({ seq: 6 }, mark)).toBe("newer");
 		expect(order.accept({ seq: 5 }, mark)).toBe("older");
-		expect(order.accept({ seq: 7 }, mark)).toBe("newer");
+		expect(order.accept({ seq: 17001 }, mark)).toBe("older");
+		expect(order.accept({ seq: 7 }, mark)).toBe("older");
+		expect(order.accept({ seq: 8 }, order.mark())).toBe("newer");
 	});
 
 	it("does not take the wrap for a restart", () => {

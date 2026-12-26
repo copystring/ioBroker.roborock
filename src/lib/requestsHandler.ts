@@ -210,7 +210,7 @@ export class RoborockRequest {
 		const connectionType = (protocol == 101) ? "MQTT" : "TCP";
 		this.sentConnectionType = connectionType;
 
-		const reduceLog = this.method === "get_clean_summary" || this.method === "service.get_record_list" || this.method === "get_photo";
+		const reduceLog = this.method === "app_get_init_status" || this.method === "get_clean_summary" || this.method === "service.get_record_list" || this.method === "get_photo";
 		const paramsStr = this.params != null ? JSON.stringify(this.params) : "";
 		const logParams = reduceLog
 			? (paramsStr ? ` | Params (${paramsStr.length < 1024 ? `${paramsStr.length}b` : `${(paramsStr.length / 1024).toFixed(1)} KB`})` : "")
@@ -378,6 +378,8 @@ export class requestsHandler {
 	}
 
 	private static readonly POLL_METHODS = [
+		"app_get_init_status",
+		"app_keep_alive",
 		"get_prop",
 		"prop.get",
 		"get_consumable",
@@ -630,7 +632,7 @@ export class requestsHandler {
 			const method = (req as any).method || "";
 
 			// Log response details; for get_clean_summary / service.get_record_list / get_photo show payload size only
-			const reduceLog = method === "get_clean_summary" || method === "service.get_record_list" || method === "get_photo";
+			const reduceLog = method === "app_get_init_status" || method === "get_clean_summary" || method === "service.get_record_list" || method === "get_photo";
 			let extraInfo = "";
 			if (Buffer.isBuffer(result)) {
 				extraInfo = `Buffer (${result.length}b)`;
