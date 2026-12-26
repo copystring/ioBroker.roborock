@@ -4,6 +4,7 @@ import { Q10CommandHandler } from "./b01/q10/Q10CommandHandler";
 import { isConnectivityLikeError } from "./errorUtils";
 import type { BaseDeviceFeatures } from "./features/baseDeviceFeatures";
 import { SKIP_COMMAND } from "./features/baseDeviceFeatures";
+import type { FramePosition, RequestObserver } from "./frameOrder";
 import { messageParser } from "./messageParser";
 
 const REQUEST_TIMEOUT = 10000;
@@ -54,7 +55,7 @@ class RequestManager {
 						throw error;
 					}
 				}
-			}, { priority });
+			}, { priority, signal: manualController.signal });
 		} finally {
 			this.tasks.delete(id);
 		}
@@ -106,7 +107,13 @@ export class RoborockRequest {
 	public startTime: number = 0;
 	public binaryType: "photo" | "map" | undefined;
 	public sentConnectionType: "MQTT" | "TCP" | undefined;
+	public observer?: RequestObserver;
 	timeoutTimer: ioBroker.Timeout | undefined;
+	private readonly publishAbort = new AbortController();
+	private awaitingPublish = false;
+	private earlyResponse?: { result: unknown; version?: string };
+	private settled = false;
+	private removeAbortListener?: () => void;
 
 	timeout: number;
 	manager: RequestManager;
@@ -145,6 +152,7 @@ export class RoborockRequest {
 		const queueDuration = Date.now() - this.creationTime;
 
 		if (signal?.aborted) throw new Error("Aborted");
+		if (this.settled) return this.promise;
 
 		// Assign fresh Message ID right before sending
 		if (this.method === "get_photo") {
@@ -174,14 +182,16 @@ export class RoborockRequest {
 
 		// Handle Manual Cancellation
 		if (signal) {
-			signal.addEventListener("abort", () => {
-				this.reject(new Error(`Task ${this.messageID} was cancelled manually.`));
-			}, { once: true });
+			const onAbort = () => this.reject(signal.reason ?? new Error(`Task ${this.messageID} was cancelled manually.`));
+			signal.addEventListener("abort", onAbort, { once: true });
+			this.removeAbortListener = () => signal.removeEventListener("abort", onAbort);
 		}
 
 		let protocol = 101;
 		let version = await this.adapter.getDeviceProtocolVersion(this.duid);
 		const timestamp = Math.floor(Date.now() / 1000);
+
+		if (this.settled) return this.promise;
 
 		// FORCE Protocol 1.0 for get_photo as it uses a specific RSA handshake
 		// that is known to work with 1.0 but fails/times out with L01.
@@ -189,7 +199,7 @@ export class RoborockRequest {
 			version = "1.0";
 		}
 
-		if (this.adapter.local_api.isConnected(this.duid) && version != "B01" && !["service.upload_by_maptype", "service.upload_record_by_url", "get_photo"].includes(this.method)) {
+		if (this.adapter.local_api.isConnected(this.duid) && version !== "A01" && version !== "B01" && !["service.upload_by_maptype", "service.upload_record_by_url", "get_photo"].includes(this.method)) {
 			protocol = 4;
 		}
 
@@ -201,7 +211,7 @@ export class RoborockRequest {
 		const connectionType = (protocol == 101) ? "MQTT" : "TCP";
 		this.sentConnectionType = connectionType;
 
-		const reduceLog = this.method === "get_clean_summary" || this.method === "service.get_record_list" || this.method === "get_photo";
+		const reduceLog = this.method === "app_get_init_status" || this.method === "get_clean_summary" || this.method === "service.get_record_list" || this.method === "get_photo";
 		const paramsStr = this.params != null ? JSON.stringify(this.params) : "";
 		const logParams = reduceLog
 			? (paramsStr ? ` | Params (${paramsStr.length < 1024 ? `${paramsStr.length}b` : `${(paramsStr.length / 1024).toFixed(1)} KB`})` : "")
@@ -232,9 +242,15 @@ export class RoborockRequest {
 			return this.promise;
 		}
 
+		if (this.settled) return this.promise;
+
 		if (version == "A01") {
-			this.adapter.mqtt_api.sendMessage(this.duid, roborockMessage);
-			this.resolve(null);
+			try {
+				await this.adapter.mqtt_api.sendMessage(this.duid, roborockMessage, this.publishAbort.signal);
+				this.resolve(null);
+			} catch (error) {
+				this.reject(error);
+			}
 			return this.promise;
 		}
 
@@ -260,6 +276,7 @@ export class RoborockRequest {
 		// --- Start Precision Timer NOW ---
 		// We start the timer only when the message is about to touch the wire.
 		this.startTime = Date.now();
+		this.observer?.onSend();
 		this.timeoutTimer = this.adapter.setTimeout(() => {
 			const runDuration = Date.now() - this.startTime;
 			this.adapter.rLog("System", this.duid, "Debug", "Lifecycle", undefined, `[Task ${this.messageID}] TIMEOUT (${this.method}) after ${runDuration}ms | limit: ${this.timeout}ms`, "debug");
@@ -268,7 +285,14 @@ export class RoborockRequest {
 
 		// Use the forced connectionType logic for decision making
 		if (protocol == 101) {
-			this.adapter.mqtt_api.sendMessage(this.duid, roborockMessage);
+			this.awaitingPublish = true;
+			try {
+				await this.adapter.mqtt_api.sendMessage(this.duid, roborockMessage, this.publishAbort.signal);
+				this.awaitingPublish = false;
+				if (this.earlyResponse) this.resolve(this.earlyResponse.result, this.earlyResponse.version);
+			} catch (error) {
+				this.reject(error);
+			}
 		} else {
 			const lengthBuffer = Buffer.alloc(4);
 			lengthBuffer.writeUInt32BE(roborockMessage.length, 0);
@@ -282,6 +306,13 @@ export class RoborockRequest {
 	}
 
 	resolve(result: unknown, version?: string) {
+		if (this.settled) return;
+		if (this.awaitingPublish) {
+			this.earlyResponse = { result, version };
+			return;
+		}
+		this.settled = true;
+		this.removeAbortListener?.();
 		if (this.timeoutTimer) this.adapter.clearTimeout(this.timeoutTimer);
 		this.adapter.pendingRequests.delete(this.messageID);
 		// Return an object if version is present, otherwise just the result
@@ -293,6 +324,10 @@ export class RoborockRequest {
 	}
 
 	reject(reason: unknown) {
+		if (this.settled) return;
+		this.settled = true;
+		this.removeAbortListener?.();
+		this.publishAbort.abort(reason);
 		if (this.timeoutTimer) this.adapter.clearTimeout(this.timeoutTimer);
 
 		// Debug logging to verify deletion
@@ -344,6 +379,8 @@ export class requestsHandler {
 	}
 
 	private static readonly POLL_METHODS = [
+		"app_get_init_status",
+		"app_keep_alive",
 		"get_prop",
 		"prop.get",
 		"get_consumable",
@@ -436,8 +473,10 @@ export class requestsHandler {
 		promise.catch(() => {});
 	}
 
-	async sendRequest(duid: string, method: string, params: unknown, options: { priority?: number; timeout?: number } = {}) {
+	async sendRequest(duid: string, method: string, params: unknown, options: { priority?: number; timeout?: number; signal?: AbortSignal; retries?: number; observer?: RequestObserver } = {}) {
+		options.signal?.throwIfAborted();
 		const version = await this.adapter.getDeviceProtocolVersion(duid);
+		options.signal?.throwIfAborted();
 
 		let manager = this.globalManager;
 		let queueName = "CommandQueue";
@@ -466,6 +505,7 @@ export class requestsHandler {
 
 		const attempt = async (retryCount: number): Promise<unknown> => {
 			const req = new RoborockRequest(this, duid, method, params, manager, queueName, version, timeout);
+			req.observer = options.observer;
 			if (method === "get_photo") {
 				req.binaryType = "photo";
 			} else if (method === "get_map_v1" || method === "get_clean_record_map") {
@@ -473,10 +513,18 @@ export class requestsHandler {
 			}
 			const taskId = `${method}_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
 
+			const onAbort = () => {
+				req.reject(options.signal?.reason ?? new Error("Status refresh aborted"));
+				manager.cancel(taskId);
+			};
+			options.signal?.throwIfAborted();
+			options.signal?.addEventListener("abort", onAbort, { once: true });
 			try {
-				const result = await manager.add(taskId, (signal) => req.send(signal), priority);
+				const queued = manager.add(taskId, (signal) => req.send(signal), priority);
+				// Cancellation also settles a task which has not yet reached the queue's head.
+				const result = await Promise.race([queued, req.promise]);
 
-				if (Array.isArray(result) && result[0] === "retry" && retryCount < MAX_REQUEST_RETRIES) {
+				if (Array.isArray(result) && result[0] === "retry" && retryCount < (options.retries ?? MAX_REQUEST_RETRIES)) {
 					this.adapter.rLog("System", duid, "Debug", "Retry", undefined, `[sendRequest] Received 'retry' for ${method} on ${duid}. Retrying (${retryCount + 1}/${MAX_REQUEST_RETRIES + 1})...`, "debug");
 					await new Promise((resolve) => {
 						const timeout = this.adapter.setTimeout(() => resolve(undefined), 1000);
@@ -486,7 +534,8 @@ export class requestsHandler {
 				}
 				return result;
 			} catch (error) {
-				if (retryCount < MAX_REQUEST_RETRIES && isRetryableError(error)) {
+				if (this.adapter.pendingRequests.get(req.messageID) === req) req.reject(error);
+				if (version !== "A01" && !options.signal?.aborted && retryCount < (options.retries ?? MAX_REQUEST_RETRIES) && isRetryableError(error)) {
 					this.adapter.rLog("System", duid, "Warn", "Retry", undefined, `[sendRequest] ${method} failed (${(error as Error).message}). Retrying (${retryCount + 1}/${MAX_REQUEST_RETRIES + 1})...`, "warn");
 					await new Promise((resolve) => {
 						const timeout = this.adapter.setTimeout(() => resolve(undefined), 1000);
@@ -495,6 +544,8 @@ export class requestsHandler {
 					return attempt(retryCount + 1);
 				}
 				throw error;
+			} finally {
+				options.signal?.removeEventListener("abort", onAbort);
 			}
 		};
 
@@ -505,20 +556,30 @@ export class requestsHandler {
 	 * Q10/B01: publishes a raw DP payload via protocol 101 without waiting for a
 	 * correlated response. The device answers via async DP shadow / protocol 102 / 301.
 	 */
-	public async publishB01Dp(duid: string, dps: Record<string, unknown>): Promise<void> {
+	public async publishB01Dp(duid: string, dps: Record<string, unknown>, signal?: AbortSignal): Promise<void> {
+		signal?.throwIfAborted();
 		const timestamp = Math.floor(Date.now() / 1000);
 		const payload = JSON.stringify({ dps, t: timestamp });
 		const roborockMessage = await this.messageParser.buildRoborockMessage(duid, 101, timestamp, payload, "B01");
 
+		signal?.throwIfAborted();
 		if (!roborockMessage) {
 			throw new Error("Failed to build B01 DP message");
 		}
 
-		await this.adapter.mqtt_api.sendMessage(duid, roborockMessage);
+		await this.adapter.mqtt_api.sendMessage(duid, roborockMessage, signal);
 		this.adapter.rLog("MQTT", duid, "->", "B01", 101, `Q10 DP publish: ${JSON.stringify(dps)}`, "debug");
 	}
 
+	public async publishA01Dp(duid: string, dps: Record<string, unknown>): Promise<void> {
+		const timestamp = Math.floor(Date.now() / 1000);
+		const frame = await this.messageParser.buildRoborockMessage(duid, 101, timestamp, JSON.stringify({ dps, t: timestamp }), "A01");
+		if (!frame) throw new Error("Failed to build A01 DP message");
+		await this.adapter.mqtt_api.sendMessage(duid, frame);
+	}
+
 	async command(_handler: BaseDeviceFeatures, duid: string, method: string, params?: unknown, id?: string) {
+		if (await _handler?.executeDeviceCommand?.(method, params)) return;
 		const b01Variant = await this.adapter.getB01Variant?.(duid);
 		if (b01Variant === "Q10") {
 			await this.getQ10CommandHandler().handleCommand(_handler, duid, method, params);
@@ -567,14 +628,15 @@ export class requestsHandler {
 		);
 	}
 
-	public resolvePendingRequest(messageID: number, result: unknown, protocol?: unknown, duid?: string, connectionType: string = "Unknown", version?: string): void {
+	public resolvePendingRequest(messageID: number, result: unknown, protocol?: unknown, duid?: string, connectionType: string = "Unknown", version?: string, frame?: FramePosition): void {
 		const req = this.adapter.pendingRequests.get(messageID);
 		if (req) {
+			if (frame && req instanceof RoborockRequest) req.observer?.onResponse(frame);
 			const reqDuid = (req as any).duid || (duid || "unknown");
 			const method = (req as any).method || "";
 
 			// Log response details; for get_clean_summary / service.get_record_list / get_photo show payload size only
-			const reduceLog = method === "get_clean_summary" || method === "service.get_record_list" || method === "get_photo";
+			const reduceLog = method === "app_get_init_status" || method === "get_clean_summary" || method === "service.get_record_list" || method === "get_photo";
 			let extraInfo = "";
 			if (Buffer.isBuffer(result)) {
 				extraInfo = `Buffer (${result.length}b)`;

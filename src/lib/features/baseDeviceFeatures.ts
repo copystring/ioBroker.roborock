@@ -4,6 +4,7 @@ import { z } from "zod";
 import type { Roborock } from "../../main";
 import { DeviceStateWriter } from "./deviceStateWriter";
 import { Feature } from "./features.enum";
+import type { FramePosition, FrameVerdict } from "../frameOrder";
 
 // --- Types & Interfaces ---
 
@@ -47,6 +48,8 @@ export type FeatureClassConstructor = new (_dependencies: FeatureDependencies, _
  * Dependencies injected into feature classes.
  */
 export interface FeatureDependencies {
+	/** Device metadata, independent of the negotiated LAN protocol. */
+	readonly advertisedPv?: string;
 	adapter: Roborock;
 	config: Roborock["config"];
 	http_api: Roborock["http_api"];
@@ -577,6 +580,30 @@ export abstract class BaseDeviceFeatures {
 
 	// --- Command Parameter Interception ---
 
+	/** Return true when a device-specific command owns transport and response handling. */
+	public async executeDeviceCommand(_method: string, _params?: unknown): Promise<boolean> {
+		return false;
+	}
+
+	public receiveStatusReport?(raw: unknown, frame: FramePosition): Promise<void>;
+
+	/** Decides about a state that the device pushed. Only a "newer" one may be written. */
+
+	public acceptPushedState(_frame: FramePosition): FrameVerdict {
+		return "unclear";
+	}
+
+	/** Whether a status response is needed to tell a late push from a restarted frame counter. */
+	public needsStatusCheck(): boolean {
+		return false;
+	}
+
+	/** Writes a state accepted by acceptPushedState. */
+	public async writeState(_state: unknown): Promise<void> {}
+
+	/** Device status received independently of correlated RPC responses. */
+	public async onDeviceStatus(_status: Record<string, unknown>): Promise<void> {}
+
 	/**
 	 * Allows feature handlers to provide/modify parameters for a command before sending.
 	 * Override this to implement logic like 'app_segment_clean' gathering segments from states.
@@ -696,6 +723,15 @@ export abstract class BaseDeviceFeatures {
 		if (!!newStates !== !!oldStates) return true; // One is defined, one is not
 		if (!newStates || !oldStates) return false; // Both undefined
 		return JSON.stringify(newStates) !== JSON.stringify(oldStates);
+	}
+
+	/** Explicit on-demand refresh contract; protocols opt in when completion is observable. */
+	public async refreshStatus(_signal?: AbortSignal): Promise<void> {
+		throw new Error("On-demand status refresh is not supported by this device");
+	}
+
+	public cancelStatusRefresh(): void {
+		// Synchronous request/response implementations have no additional waiter.
 	}
 
 	public async updateStatus(): Promise<void> {

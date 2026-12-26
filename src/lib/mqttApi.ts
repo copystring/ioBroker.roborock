@@ -1,3 +1,4 @@
+import type { Q10StatusProcessor } from "./b01/q10/Q10DpDispatcher";
 import * as crypto from "node:crypto";
 import type { EventEmitter } from "node:events";
 import * as mqtt from "mqtt";
@@ -10,6 +11,8 @@ import { MapDecryptor as B01MapDecryptor } from "./map/b01/MapDecryptor";
 import { ROBOROCK_PROTO_STR } from "./map/b01/roborock_proto";
 import { B01ChunkAssembler } from "./B01ChunkAssembler";
 import { PhotoManager } from "./PhotoManager";
+import { isClassicV1 } from "./v1StatusSync";
+import type { FramePosition } from "./frameOrder";
 
 let cachedB01RobotMapType: protobuf.Type | null = null;
 
@@ -25,6 +28,7 @@ export class mqtt_api {
 	mqttOptions: any;
 	private connecting?: Promise<void>;
 	private closeClient?: () => void;
+	private readonly pendingPublishes = new Set<(error: Error) => void>();
 
 	constructor(adapter: Roborock) {
 		this.adapter = adapter;
@@ -167,6 +171,7 @@ export class mqtt_api {
 	private setConnected(connected: boolean): void {
 		if (this.connected === connected) return;
 		this.connected = connected;
+		if (!connected) this.adapter.deviceManager?.resetStatusSync?.();
 		this.adapter.rLog("MQTT", null, "Info", undefined, undefined, connected ? "MQTT subscription active." : "MQTT subscription offline.", "info");
 		this.adapter.onMqttConnectionChange(connected);
 	}
@@ -209,8 +214,13 @@ export class mqtt_api {
 				}
 				const allMessages = this.adapter.requestsHandler.messageParser.decodeMsg(message, duid);
 
-				for (const data of allMessages) {
-					await this.handleDecodedMessage(finalDuid, data);
+				const received = allMessages.map(data => ({
+					data,
+					a01Processor: data.version === "A01" ? this.adapter.a01StatusRefresh.capture(finalDuid) : undefined,
+					q10Processor: this.q10DpDispatcher.captureStatusProcessor(finalDuid),
+				}));
+				for (const { data, a01Processor, q10Processor } of received) {
+					await this.handleDecodedMessage(finalDuid, data, a01Processor, q10Processor);
 				}
 			} catch (error: unknown) {
 				this.adapter.rLog("MQTT", null, "Error", "MQTT", undefined, `Error processing MQTT message on ${topic}: ${this.adapter.errorStack(error)}`, "error");
@@ -295,7 +305,18 @@ export class mqtt_api {
 	/**
 	 * Processes a single decoded Roborock message frame.
 	 */
-	async handleDecodedMessage(duid: string, data: any): Promise<void> {
+	async handleDecodedMessage(duid: string, data: any, a01Processor?: (response: { dps?: Record<string, unknown> }) => Promise<void>, q10Processor = this.q10DpDispatcher.captureStatusProcessor(duid)): Promise<void> {
+		// A01 RPC replies (102) and pushes use the same DP envelope, not V1 RPC IDs.
+		if (data.version === "A01") {
+			const process = a01Processor ?? this.adapter.a01StatusRefresh.capture(duid);
+			try {
+				const payload = Buffer.isBuffer(data.payload) ? data.payload.toString("utf8") : String(data.payload ?? "");
+				await process(JSON.parse(payload));
+			} catch (error) {
+				this.adapter.rLog("MQTT", duid, "Error", "A01", undefined, `Failed to process A01 payload: ${error}`, "error");
+			}
+			return;
+		}
 		// 1. Generic A01 / B01 JSON payloads. Specialized protocols (e.g. 102/500) are handled below exactly once.
 		const isGenericJsonProtocol =
 			(data.version === "A01" || data.version === "B01") &&
@@ -307,7 +328,7 @@ export class mqtt_api {
 
 		// 2. Protocol 102 (General Command Response)
 		if (data.protocol === 102) {
-			await this.handleProtocol102(duid, data);
+			await this.handleProtocol102(duid, data, q10Processor);
 			return;
 		}
 
@@ -398,7 +419,7 @@ export class mqtt_api {
 	/**
 	 * Handles Protocol 102 (General Command Response).
 	 */
-	private async handleProtocol102(duid: string, data: any): Promise<void> {
+	private async handleProtocol102(duid: string, data: any, q10Processor: Q10StatusProcessor): Promise<void> {
 		try {
 			const payloadStr = Buffer.isBuffer(data.payload) ? data.payload.toString("utf8") : String(data.payload ?? "");
 			const parsed = JSON.parse(payloadStr);
@@ -421,17 +442,29 @@ export class mqtt_api {
 
 			if (!dps102 || typeof dps102 !== "object") return;
 
+			// V1 devices report a new state by themselves: { dps: { "121": <state> } }
+			const pushedState = parsed.dps?.["121"];
+			const hasReport = isClassicV1(data.version) && parsed.dps?.["142"] !== undefined;
+			if (hasReport) {
+				await handler?.receiveStatusReport?.(parsed.dps["142"], data).catch(() => {
+					this.adapter.rLog("MQTT", duid, "<-", data.version, String(data.protocol), "Failed to apply status report", "warn");
+				});
+			}
+			if (isClassicV1(data.version) && typeof pushedState === "number") {
+				await this.adapter.deviceManager.handlePushedState(duid, pushedState, data);
+			}
+
 			const pendingRequest = this.adapter.pendingRequests.get(dps102.id);
 			if (pendingRequest) {
-				await this.resolveProtocol102Request(duid, data.protocol, dps102, pendingRequest);
+				await this.resolveProtocol102Request(duid, data.protocol, dps102, pendingRequest, data);
 			}
 
 			let handledByQ10 = false;
 			if (b01Variant === "Q10" && handler) {
-				handledByQ10 = await this.q10DpDispatcher.dispatchProtocol102(duid, parsed, dps102);
+				handledByQ10 = await this.q10DpDispatcher.dispatchProtocol102(duid, parsed, dps102, q10Processor);
 			}
 
-			if (!pendingRequest && !this.adapter.requestsHandler.isRequestRecentlyFinished(dps102.id) && !handledByQ10) {
+			if (!pendingRequest && !this.adapter.requestsHandler.isRequestRecentlyFinished(dps102.id) && !handledByQ10 && !hasReport) {
 				const version = data.version || await this.adapter.getDeviceProtocolVersion(duid).catch(() => "1.0");
 				this.adapter.rLog("MQTT", duid, "<-", version, String(data.protocol), payloadStr, "debug");
 			}
@@ -440,17 +473,17 @@ export class mqtt_api {
 		}
 	}
 
-	private async resolveProtocol102Request(duid: string, protocol: number, dps102: any, pending: any): Promise<void> {
+	private async resolveProtocol102Request(duid: string, protocol: number, dps102: any, pending: any, frame: FramePosition): Promise<void> {
 		const isBinaryDataMethod = ["get_map_v1", "get_clean_record_map", "get_photo"].includes(pending.method);
 
 		if (isBinaryDataMethod) {
 			const isSuccessOk = dps102.result === "ok" || (Array.isArray(dps102.result) && dps102.result[0] === "ok");
 			if (isSuccessOk) {
 			} else {
-				this.adapter.requestsHandler.resolvePendingRequest(dps102.id, dps102.result, protocol, duid, "MQTT");
+				this.adapter.requestsHandler.resolvePendingRequest(dps102.id, dps102.result, protocol, duid, "MQTT", undefined, frame);
 			}
 		} else {
-			this.adapter.requestsHandler.resolvePendingRequest(dps102.id, dps102.result, protocol, duid, "MQTT");
+			this.adapter.requestsHandler.resolvePendingRequest(dps102.id, dps102.result, protocol, duid, "MQTT", undefined, frame);
 		}
 	}
 
@@ -473,7 +506,7 @@ export class mqtt_api {
 
 			const pendingRequest = this.adapter.pendingRequests.get(inner.id);
 			if (pendingRequest) {
-				await this.resolveProtocol102Request(duid, 101, inner, pendingRequest);
+				await this.resolveProtocol102Request(duid, 101, inner, pendingRequest, data);
 			}
 		} catch (e) {
 			this.adapter.rLog("MQTT", duid, "Error", "101", undefined, `Failed to parse Protocol 101 response: ${e}`, "error");
@@ -875,12 +908,37 @@ export class mqtt_api {
 	/**
 	 * Publishes a message to the MQTT broker.
 	 */
-	async sendMessage(duid: string, roborockMessage: Buffer): Promise<void> {
-		if (this.client && this.connected) {
-			const rriot = this.adapter.http_api.get_rriot();
-			const topic = `rr/m/i/${rriot.u}/${this.mqttUser}/${duid}`;
-			this.client.publish(topic, roborockMessage, { qos: 1 });
+	async sendMessage(duid: string, roborockMessage: Buffer, signal?: AbortSignal): Promise<void> {
+		signal?.throwIfAborted();
+		if (!this.client || !this.connected) {
+			throw Object.assign(new Error("MQTT connection unavailable while publishing"), { code: "ECONNRESET" });
 		}
+		const client = this.client;
+		const rriot = this.adapter.http_api.get_rriot();
+		const topic = `rr/m/i/${rriot.u}/${this.mqttUser}/${duid}`;
+		await new Promise<void>((resolve, reject) => {
+			let settled = false;
+			const finish = (error?: Error | null) => {
+				if (settled) return;
+				settled = true;
+				if (timer !== undefined) this.adapter.clearTimeout(timer);
+				this.pendingPublishes.delete(finish);
+				signal?.removeEventListener("abort", onAbort);
+				if (error) reject(error);
+				else resolve();
+			};
+			const onAbort = () => finish(signal?.reason ?? new Error("MQTT publish aborted"));
+			this.pendingPublishes.add(finish);
+			signal?.addEventListener("abort", onAbort, { once: true });
+			const timer = this.adapter.setTimeout(() => {
+				finish(Object.assign(new Error("Timed out waiting for MQTT publish acknowledgement"), { code: "ETIMEDOUT" }));
+			}, 10000);
+			try {
+				client.publish(topic, roborockMessage, { qos: 1 }, finish);
+			} catch (error) {
+				finish(error as Error);
+			}
+		});
 	}
 
 	isConnected(): boolean {
@@ -900,6 +958,7 @@ export class mqtt_api {
 	}
 
 	public clearIntervals(): void {
+		for (const finish of this.pendingPublishes) finish(new Error("MQTT client stopped"));
 		this.closeClient?.();
 		this.photoManager.clearIntervals();
 	}

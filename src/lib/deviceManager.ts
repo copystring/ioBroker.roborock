@@ -1,23 +1,30 @@
 // src/lib/DeviceManager.ts
 
 import type { Roborock } from "../main";
+import type { Device } from "./httpApi";
 // Import BaseDeviceFeatures value
 import { BaseDeviceFeatures, FeatureDependencies } from "./features/baseDeviceFeatures";
 import { FallbackBaseFeatures, FallbackVacuumFeatures } from "./features/fallbackFeatures";
-import { DEFAULT_PROFILE, VacuumProfile } from "./features/vacuum/v1VacuumFeatures";
+import { DEFAULT_PROFILE, VacuumProfile, V1VacuumFeatures } from "./features/vacuum/v1VacuumFeatures";
 
 import { ProductHelper } from "./productHelper";
 import { Feature } from "./features/features.enum";
 import { getB01VariantFromModel } from "./b01Variant";
 import { isB01ParkedState } from "./map/b01/B01StateSemantics";
+import { getZeoOneAliasStates, getZeoOneDpMetadata } from "./zeoOneStateMetadata";
+import { parseZeoOnePackedProgram, ZEO_ONE_BOOLEAN_STATES, ZEO_ONE_DRYING_MODES, ZEO_ONE_NUMERIC_STATES, ZEO_ONE_STATUS_LABELS } from "./zeoOneStatusLabels";
 
 // Import indices to trigger decorators
 import "./features/vacuum/index";
+import "./features/washer/ZeoOneFeatures";
 
 import { Q7VacuumFeatures } from "./features/vacuum/b01/Q7VacuumFeatures";
 import { Q10VacuumFeatures } from "./features/vacuum/b01/Q10VacuumFeatures";
-function createFeaturesForModel(adapter: Roborock, duid: string, robotModel: string, productCategory: string | null, protocolVersion: string | null): BaseDeviceFeatures {
+import type { FramePosition } from "./frameOrder";
+function createFeaturesForModel(adapter: Roborock, device: Device, robotModel: string, productCategory: string | null, protocolVersion: string | null): BaseDeviceFeatures {
+	const { duid, pv } = device;
 	const dependencies: FeatureDependencies = {
+		advertisedPv: pv,
 		adapter: adapter,
 		config: adapter.config,
 		http_api: adapter.http_api,
@@ -91,6 +98,8 @@ function createFeaturesForModel(adapter: Roborock, duid: string, robotModel: str
 }
 
 export class DeviceManager {
+	private static readonly ZEO_ONE_MODEL = "roborock.wm.a102";
+	private readonly zeoOneLocations = new Map<string, string>();
 	private adapter: Roborock;
 	private static readonly HOME_DATA_DEVICE_STATUS_MAP: Record<string, string> = {
 		"122": "battery",
@@ -144,7 +153,7 @@ export class DeviceManager {
 					}
 
 					const version = await this.adapter.getDeviceProtocolVersion(duid);
-					const handler = createFeaturesForModel(this.adapter, duid, model, category, version);
+					const handler = createFeaturesForModel(this.adapter, device, model, category, version);
 
 					// Store handler and initialize
 					this.deviceFeatureHandlers.set(duid, handler);
@@ -237,6 +246,7 @@ export class DeviceManager {
 	// Track previous state
 	private lastStateCode = new Map<string, number>();
 	private skipPollUntilNextHomeData = new Set<string>(); // cleared each slow tick
+	private requestedPolls = new Set<string>(); // devices that reported a new state themselves
 
 	/**
 	 * Get current state code. V1 uses deviceStatus.state, B01 uses deviceStatus.status.
@@ -274,6 +284,30 @@ export class DeviceManager {
 	/** Parked/docked: fetch history only then (cloud has new record). 4 = docked, 8 = Charging, 100 = Fully Charged. */
 	private isParkedState(stateCode: number): boolean {
 		return isB01ParkedState(stateCode);
+	}
+
+	/**
+	 * Handles a state that the device reports by itself. A new state is polled on the next tick instead
+	 * of the next slow tick, because the push does not contain the other status values. The state itself
+	 * is written at once if the handler can tell that it is newer than the last known one.
+	 */
+	public async handlePushedState(duid: string, stateCode: number, frame: FramePosition): Promise<void> {
+		const handler = this.deviceFeatureHandlers.get(duid);
+		const verdict = handler?.acceptPushedState?.(frame) ?? "unclear";
+		if (verdict === "duplicate") return;
+		this.skipPollUntilNextHomeData.delete(duid); // the device is reachable again
+		if (verdict === "older") return; // checked with the next poll, see needsStatusCheck
+
+		if (this.lastStateCode.get(duid) !== stateCode) this.requestedPolls.add(duid);
+		if (verdict === "newer") {
+			await handler?.writeState(stateCode).catch((e: unknown) => this.adapter.catchError(e, "handlePushedState", duid));
+		}
+	}
+
+	public resetStatusSync(): void {
+		for (const handler of this.deviceFeatureHandlers.values()) {
+			if (handler instanceof V1VacuumFeatures) handler.statusSync?.reset();
+		}
 	}
 
 	/** Starts polling. updateInterval (UI) drives everything except TCP; TCP keepalive is fixed 30s. */
@@ -322,7 +356,12 @@ export class DeviceManager {
 				const lastState = this.lastStateCode.get(duid) || 0;
 				const isActive = this.isActiveState(lastState);
 				const isFastTick = (mainUpdateCount % 2 === 0);
-				const shouldPoll = isSlowTick || (isActive && isFastTick);
+				const isRequested = this.requestedPolls.has(duid) || handler.needsStatusCheck?.();
+				const sync = handler instanceof V1VacuumFeatures ? handler.statusSync : undefined;
+				const now = Date.now();
+				if (sync && device.online && this.adapter.mqtt_api?.isConnected()) void sync.tick(now);
+				const fastPoll = isActive && isFastTick;
+				const shouldPoll = isSlowTick || isRequested || (sync?.pollDue(now, fastPoll) ?? fastPoll);
 
 				if (!shouldPoll) continue;
 
@@ -331,13 +370,15 @@ export class DeviceManager {
 						await this.adapter.updateDeviceInfo(duid, cloudDevices);
 						await this.updateHomeDataDeviceStatus(duid, cloudDevices);
 					}
-					if (!device.online) continue;
+					// A push proves that the device is online, the cloud data may be up to one slow tick old.
+					if (!device.online && !isRequested) continue;
 					const version = await this.adapter.getDeviceProtocolVersion(duid);
 					if (this.pollingDevices.has(duid)) {
 						this.adapter.rLog("System", duid, "Debug", version, undefined, "Skipping poll because previous poll is still running.", "debug");
 						continue;
 					}
 
+					this.requestedPolls.delete(duid);
 					this.pollingDevices.add(duid);
 					try {
 						switch (version) {
@@ -492,13 +533,15 @@ export class DeviceManager {
 			await handler.updateCleanSummary().catch((e: unknown) => this.adapter.catchError(e, "updateCleanSummary", duid));
 		}
 
-		this.lastStateCode.set(duid, currentState);
+		// A state pushed during the poll is newer than currentState and must stay.
+		if ((this.lastStateCode.get(duid) || 0) === lastState) this.lastStateCode.set(duid, currentState);
 	}
 
 	/**
 	 * Stops polling.
 	 */
 	public stopPolling(): void {
+		this.resetStatusSync();
 		if (this.mainUpdateInterval) {
 			// Cast to any for ioBroker interval
 			this.adapter.clearInterval(this.mainUpdateInterval as any);
@@ -524,25 +567,59 @@ export class DeviceManager {
 		await handler.updateExtraStatus();
 	}
 
+	/** Shared raw-state schema for HomeData and MQTT, so neither source resets labels. */
+	public getRawDeviceStatusCommon(duid: string, dp: string, type: ioBroker.CommonType, status: Record<string, unknown> = {}): Partial<ioBroker.StateCommon> {
+		const base = { name: dp, type, read: true, write: false };
+		if (this.adapter.http_api.getRobotModel?.(duid) !== DeviceManager.ZEO_ONE_MODEL) return base;
+		if ("10005" in status) {
+			let info = status["10005"];
+			if (typeof info === "string") {
+				try {
+					info = JSON.parse(info);
+				} catch {
+					info = undefined;
+				}
+			}
+			const location = (info as { oba?: { location?: unknown } } | undefined)?.oba?.location;
+			if (typeof location === "string") this.zeoOneLocations.set(duid, location);
+			else this.zeoOneLocations.delete(duid);
+		}
+		return { ...base, ...getZeoOneDpMetadata(dp, this.adapter.language, this.zeoOneLocations.get(duid)) };
+	}
+
 	/**
-	 * Applies numeric device.status values from cloud HomeData.
+	 * Applies all scalar device.status values from cloud HomeData.
+	 *
+	 * HomeData is the only status source for some product categories. Preserve its
+	 * raw keys under deviceStatus so unknown devices do not silently lose values;
+	 * named device and consumable states remain supplemental compatibility aliases.
 	 */
 	public async updateHomeDataDeviceStatus(duid: string, devices = this.adapter.http_api.getDevices()): Promise<void> {
 		const handler = this.deviceFeatureHandlers.get(duid);
 		if (!handler) return;
 
 		const device = devices.find((d) => d.duid === duid);
-		if (!device?.deviceStatus) return; // 'deviceStatus' exists on Device type
+		if (!device?.deviceStatus) return;
 		const status = device.deviceStatus as Record<string, unknown>;
+		const statusPath = `Devices.${duid}.deviceStatus`;
+
+		await this.adapter.ensureFolder(statusPath);
 
 		for (const [attribute, value] of Object.entries(status)) {
+			if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") {
+				const path = `${statusPath}.${attribute}`;
+				const type: ioBroker.CommonType = typeof value === "string" ? "string" : typeof value === "number" ? "number" : "boolean";
+				await this.adapter.ensureState(path, this.getRawDeviceStatusCommon(duid, attribute, type, status));
+				await this.adapter.setStateChanged(path, { val: value, ack: true });
+			}
+
 			const statusName = DeviceManager.HOME_DATA_DEVICE_STATUS_MAP[attribute];
 			if (statusName) {
 				if (typeof value !== "number" || !Number.isInteger(value) || value < 0 || value > 100) continue;
 				const common = handler.getCommonDeviceStates(statusName);
 
-				await this.adapter.ensureState(`Devices.${duid}.deviceStatus.${statusName}`, common || {});
-				await this.adapter.setStateChanged(`Devices.${duid}.deviceStatus.${statusName}`, { val: value, ack: true });
+				await this.adapter.ensureState(`${statusPath}.${statusName}`, common || {});
+				await this.adapter.setStateChanged(`${statusPath}.${statusName}`, { val: value, ack: true });
 				continue;
 			}
 
@@ -552,10 +629,202 @@ export class DeviceManager {
 			if (typeof value !== "number" || !Number.isInteger(value)) continue;
 			if (value < 0 || value > 100) continue;
 
-			const common = handler.getCommonConsumable(mappedName); // Use mapped name
+			const common = handler.getCommonConsumable(mappedName);
 
 			await this.adapter.ensureState(`Devices.${duid}.consumables.${mappedName}`, common || {});
 			await this.adapter.setStateChanged(`Devices.${duid}.consumables.${mappedName}`, { val: value, ack: true });
 		}
+
+		await this.updateZeoOneStatus(duid, status);
+	}
+
+	/**
+	 * Apply Zeo One read-only interpretations from either HomeData or A01.
+	 * Raw numeric DP states are written by the source path before this method.
+	 */
+	public async updateZeoOneStatus(duid: string, status: Record<string, unknown>): Promise<void> {
+		if (this.adapter.http_api.getRobotModel?.(duid) !== DeviceManager.ZEO_ONE_MODEL) return;
+
+		const statusPath = `Devices.${duid}.deviceStatus`;
+		for (const [dp, { alias, values }] of Object.entries(ZEO_ONE_STATUS_LABELS)) {
+			if (!(dp in status)) continue;
+			const value = status[dp];
+			const numeric = typeof value === "string" && /^\d+$/.test(value) ? Number(value) : value;
+			const label = typeof numeric === "number" && Number.isSafeInteger(numeric)
+				? values[numeric] ?? `Unknown (${numeric})`
+				: null;
+			const path = `${statusPath}.${alias}`;
+			const metadata = this.getRawDeviceStatusCommon(duid, dp, "number", status);
+			await this.adapter.ensureState(path, { name: metadata.name, states: getZeoOneAliasStates(metadata, values), type: "string", read: true, write: false });
+			await this.adapter.setStateChanged(path, { val: label, ack: true });
+		}
+
+		for (const [dp, { alias, unit, values, max }] of Object.entries(ZEO_ONE_NUMERIC_STATES)) {
+			if (!(dp in status)) continue;
+			const raw = status[dp];
+			const numeric = typeof raw === "string" && /^\d+$/.test(raw) ? Number(raw) : raw;
+			const valid = typeof numeric === "number" && Number.isSafeInteger(numeric) && numeric >= 0;
+			const value = valid && (max === undefined || numeric <= max)
+				? values ? values[numeric] ?? null : numeric
+				: null;
+			const path = `${statusPath}.${alias}`;
+			const metadata = this.getRawDeviceStatusCommon(duid, dp, "number", status);
+			await this.adapter.ensureState(path, { name: metadata.name, states: values ? getZeoOneAliasStates(metadata, values) : metadata.states, type: "number", unit, read: true, write: false });
+			await this.adapter.setStateChanged(path, { val: value, ack: true });
+		}
+
+		for (const [dp, alias] of Object.entries(ZEO_ONE_BOOLEAN_STATES)) {
+			if (!(dp in status)) continue;
+			const raw = status[dp];
+			const value = raw === 0 || raw === "0" ? false : raw === 1 || raw === "1" ? true : null;
+			const path = `${statusPath}.${alias}`;
+			const metadata = this.getRawDeviceStatusCommon(duid, dp, "number", status);
+			await this.adapter.ensureState(path, { name: metadata.name, states: getZeoOneAliasStates(metadata, { 0: false, 1: true }), type: "boolean", read: true, write: false });
+			await this.adapter.setStateChanged(path, { val: value, ack: true });
+		}
+
+		if ("210" in status) {
+			const raw = status["210"];
+			const numeric = typeof raw === "string" && /^\d+$/.test(raw) ? Number(raw) : raw;
+			const value = typeof numeric === "number" && Number.isSafeInteger(numeric) ? ZEO_ONE_DRYING_MODES[numeric] ?? null : null;
+			const path = `${statusPath}.drying_mode_name`;
+			const metadata = this.getRawDeviceStatusCommon(duid, "210", "number", status);
+			await this.adapter.ensureState(path, { name: metadata.name, states: getZeoOneAliasStates(metadata, ZEO_ONE_DRYING_MODES), type: "string", read: true, write: false });
+			await this.adapter.setStateChanged(path, { val: value, ack: true });
+		}
+
+		await this.updateZeoOneCustomProgram(duid, status, statusPath);
+	}
+
+	/**
+	 * Decode Zeo One DP 222. Only use DP 239 when it arrived with DP 222,
+	 * so an old time cannot be attributed to a new program.
+	 */
+	private async updateZeoOneCustomProgram(duid: string, status: Record<string, unknown>, statusPath: string): Promise<void> {
+		if (!("222" in status)) return;
+		const rawProgram = parseZeoOnePackedProgram(status["222"]);
+		if (rawProgram === undefined) return;
+
+		const timeValue = status["239"];
+		const rawTotalTime = typeof timeValue === "string" && /^\d+$/.test(timeValue) ? Number(timeValue) : timeValue;
+		const totalTime = typeof rawTotalTime === "number" && Number.isSafeInteger(rawTotalTime) && rawTotalTime >= 0
+			? rawTotalTime
+			: undefined;
+		const program = rawProgram & 0xff;
+		const mode = (rawProgram & 0x300) >> 8;
+		const temperatureLevel = (rawProgram & 0x1c00) >> 10;
+		const rinse = (rawProgram & 0xe000) >> 13;
+		const spinLevel = (rawProgram & 0x70000) >> 16;
+		const dryingMode = (rawProgram & 0x380000) >> 19;
+		const soakLevel = (rawProgram & 0x1c00000) >> 22;
+		const dryCareMode = (rawProgram & 0xe000000) >> 25;
+		const customProgramPath = `${statusPath}.custom_program`;
+
+		const localized = (en: string, de: string): string | ioBroker.StringOrTranslated => ({ en, de });
+		const valueText = (en: string, de: string): string => this.adapter.language?.toLowerCase().startsWith("de") ? de : en;
+		const programNames: Record<number, { en: string; de: string }> = {
+			2: { en: "Quick", de: "Schnell" },
+			23: { en: "Cotton/Linen", de: "Baumwolle" },
+		};
+		const pluginProgramName = ZEO_ONE_STATUS_LABELS["205"].values[program];
+		const programName = programNames[program] ?? {
+			en: pluginProgramName ?? `Program ${program}`,
+			de: pluginProgramName ?? `Programm ${program}`,
+		};
+		const temperatureByLevel: Record<number, number> = { 1: 0, 2: 30, 3: 40, 4: 60, 5: 90, 6: 20 };
+		const temperature = temperatureByLevel[temperatureLevel];
+		const spinByLevel: Record<number, number> = { 1: 0, 2: 400, 3: 600, 4: 800, 5: 1000, 6: 1200, 7: 1400 };
+		const soakByLevel: Record<number, number> = { 0: 0, 1: 5, 2: 10, 3: 15, 4: 20 };
+		const dryingDegreeByMode: Record<number, number> = { 0: 0, 1: 2, 2: 1, 3: 3 };
+
+		await this.adapter.ensureFolder(customProgramPath);
+		const states: Array<{ id: string; common: Partial<ioBroker.StateCommon>; value: ioBroker.StateValue }> = [
+			{
+				id: "program",
+				common: { name: localized("Custom program", "Benutzerdefiniertes Programm"), type: "number", read: true, write: false },
+				value: program,
+			},
+			{
+				id: "program_name",
+				common: { name: localized("Custom program name", "Name des benutzerdefinierten Programms"), type: "string", read: true, write: false },
+				value: valueText(programName.en, programName.de),
+			},
+			{
+				id: "mode",
+				common: {
+					name: localized("Mode", "Modus"), type: "number", read: true, write: false,
+					states: { 1: valueText("Wash", "Waschen"), 2: valueText("Wash and dry", "Waschen und Trocknen"), 3: valueText("Dry", "Trocknen") },
+				},
+				value: mode,
+			},
+			{
+				id: "temperature",
+				common: {
+					name: temperature === undefined ? localized("Temperature level", "Temperaturstufe") : localized("Temperature", "Temperatur"),
+					type: "number", unit: temperature === undefined ? undefined : "°C", read: true, write: false,
+				},
+				value: temperature ?? temperatureLevel,
+			},
+			{
+				id: "rinse_cycles",
+				common: { name: localized("Rinse cycles", "Spülzyklen"), type: "number", read: true, write: false },
+				value: rinse,
+			},
+			{
+				id: "spin_speed",
+				common: { name: localized("Spin speed", "Schleuderdrehzahl"), type: "number", unit: spinByLevel[spinLevel] === undefined ? undefined : "rpm", read: true, write: false },
+				value: spinByLevel[spinLevel] ?? spinLevel,
+			},
+			{
+				id: "drying_degree",
+				common: {
+					name: localized("Drying degree", "Trocknungsgrad"), type: "number", read: true, write: false,
+					states: { 0: valueText("Off", "Aus"), 1: valueText("Low", "Niedrig"), 2: valueText("Medium", "Mittel"), 3: valueText("High", "Hoch") },
+				},
+				value: dryingDegreeByMode[dryingMode] ?? dryingMode,
+			},
+			{
+				id: "soak_duration",
+				common: { name: localized("Soak duration", "Dauer des Einweichens"), type: "number", unit: soakByLevel[soakLevel] === undefined ? undefined : "min", read: true, write: false },
+				value: soakByLevel[soakLevel] ?? soakLevel,
+			},
+			{
+				id: "dry_care_mode",
+				common: {
+					name: localized("Dry care", "Pflege beim Trocknen"), type: "number", read: true, write: false,
+					states: { 0: valueText("Off", "Aus"), 1: valueText("Soft", "Sanft"), 2: valueText("Normal", "Normal") },
+				},
+				value: dryCareMode,
+			},
+		];
+
+		states.push({
+			id: "total_time",
+			common: { name: localized("Total program time", "Gesamtdauer des Programms"), type: "number", unit: "min", read: true, write: false },
+			value: totalTime ?? null,
+		});
+
+		const displayFields: Record<string, { dp: string; values?: Record<string, string | number | null> }> = {
+			program: { dp: "205" }, mode: { dp: "204" },
+			temperature: { dp: "207", values: temperatureByLevel },
+			rinse_cycles: { dp: "208" }, spin_speed: { dp: "209", values: spinByLevel },
+			drying_degree: { dp: "210", values: dryingDegreeByMode },
+			soak_duration: { dp: "233", values: soakByLevel }, dry_care_mode: { dp: "244" },
+		};
+		for (const state of states) {
+			const field = displayFields[state.id];
+			if (!field) continue;
+			const metadata = this.getRawDeviceStatusCommon(duid, field.dp, "number", status);
+			// An unknown temperature remains an explicitly named level, without a physical unit.
+			if (typeof metadata.name === "object" && !(state.id === "temperature" && temperature === undefined)) state.common.name = metadata.name;
+			const labels = field.values ? getZeoOneAliasStates(metadata, field.values) : metadata.states;
+			if (labels) state.common.states = { ...state.common.states as Record<string, string>, ...labels as Record<string, string> };
+		}
+
+		await Promise.all(states.map(async ({ id, common, value }) => {
+			const path = `${customProgramPath}.${id}`;
+			await this.adapter.ensureState(path, common);
+			await this.adapter.setStateChanged(path, { val: value, ack: true });
+		}));
 	}
 }
