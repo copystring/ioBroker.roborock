@@ -61,7 +61,7 @@
     "rimraf": "^6.1.4",
     "shx": "^0.4.0",
     "strip-json-comments": "^5.1.0",
-    "typescript": "^6.0.3",
+    "typescript": "^7.1.2",
     "vitest": "^5.1.2",
     "yaml-lint": "^1.7.0"
   },
