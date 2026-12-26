@@ -1555,9 +1555,13 @@ export class Roborock extends utils.Adapter {
 	 */
 	private async handleCommand(duid: string, folder: string, command: string, state: ioBroker.State, handler: BaseDeviceFeatures, id: string) {
 		if (folder === "resetConsumables" && state.val === true) {
-			await this.requestsHandler.command(handler, duid, "reset_consumable", command, id);
-			// Reset button
-			this.setResetTimeout(id);
+			try {
+				await this.requestsHandler.command(handler, duid, "reset_consumable", command, id);
+				await handler.updateConsumables().catch((e: unknown) => this.catchError(e, "updateConsumables", duid));
+			} finally {
+				// Reset button
+				this.setResetTimeout(id);
+			}
 		} else if (folder === "programs" && command === "startProgram") {
 			await this.executeSceneProgram(duid, state.val as string | number);
 			// Scene execution can continue asynchronously in local queue mode.

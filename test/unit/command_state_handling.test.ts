@@ -80,6 +80,60 @@ describe("command state handling", () => {
 		expect(adapter.catchError).not.toHaveBeenCalled();
 	}, 10000);
 
+	it("refreshes consumables after resetting a consumable and resets the button", async () => {
+		const { Roborock } = await import("../../src/main");
+		const commandSpy = vi.fn().mockResolvedValue(undefined);
+		const updateConsumablesSpy = vi.fn().mockResolvedValue(undefined);
+		const setResetTimeoutSpy = vi.fn();
+		const handler = {
+			protocolVersion: "1.0",
+			updateConsumables: updateConsumablesSpy
+		};
+		const adapter = Object.assign(Object.create(Roborock.prototype), {
+			deviceFeatureHandlers: new Map([["duid1", handler]]),
+			requestsHandler: { command: commandSpy },
+			setResetTimeout: setResetTimeoutSpy,
+			rLog: vi.fn(),
+			catchError: vi.fn()
+		});
+
+		const stateId = "roborock.0.Devices.duid1.resetConsumables.reset_sensor";
+		await adapter.onStateChange(stateId, { val: true, ack: false });
+
+		expect(commandSpy).toHaveBeenCalledWith(handler, "duid1", "reset_consumable", "reset_sensor", stateId);
+		expect(updateConsumablesSpy).toHaveBeenCalledTimes(1);
+		expect(setResetTimeoutSpy).toHaveBeenCalledWith(stateId);
+		expect(adapter.catchError).not.toHaveBeenCalled();
+	});
+
+	it("still resets the consumable button if updateConsumables fails", async () => {
+		const { Roborock } = await import("../../src/main");
+		const refreshError = new Error("timeout");
+		const commandSpy = vi.fn().mockResolvedValue(undefined);
+		const updateConsumablesSpy = vi.fn().mockRejectedValue(refreshError);
+		const setResetTimeoutSpy = vi.fn();
+		const catchErrorSpy = vi.fn();
+		const handler = {
+			protocolVersion: "1.0",
+			updateConsumables: updateConsumablesSpy
+		};
+		const adapter = Object.assign(Object.create(Roborock.prototype), {
+			deviceFeatureHandlers: new Map([["duid1", handler]]),
+			requestsHandler: { command: commandSpy },
+			setResetTimeout: setResetTimeoutSpy,
+			rLog: vi.fn(),
+			catchError: catchErrorSpy
+		});
+
+		const stateId = "roborock.0.Devices.duid1.resetConsumables.reset_sensor";
+		await adapter.onStateChange(stateId, { val: true, ack: false });
+
+		expect(commandSpy).toHaveBeenCalledWith(handler, "duid1", "reset_consumable", "reset_sensor", stateId);
+		expect(updateConsumablesSpy).toHaveBeenCalledTimes(1);
+		expect(catchErrorSpy).toHaveBeenCalledWith(refreshError, "updateConsumables", "duid1");
+		expect(setResetTimeoutSpy).toHaveBeenCalledWith(stateId);
+	});
+
 	it("starts scene programs with the full cmd_ids payload resolved from app_get_program", async () => {
 		const cmdIds = [
 			{ id: 11, cmd_id: "sound", value: "code_mode_process_9" },
