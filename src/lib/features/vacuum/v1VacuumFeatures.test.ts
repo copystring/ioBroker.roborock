@@ -34,7 +34,7 @@ describe("V1VacuumFeatures", () => {
 			setStateChanged: vi.fn().mockResolvedValue(undefined),
 			setState: vi.fn(),
 			ensureState: vi.fn().mockResolvedValue(undefined),
-			ensureFolder: vi.fn().mockResolvedValue(undefined),
+			setFolderNotExistsAsync: vi.fn().mockResolvedValue(undefined),
 			getStateAsync: vi.fn().mockResolvedValue(undefined),
 			getStatesAsync: vi.fn().mockResolvedValue({}),
 			getObjectAsync: vi.fn().mockResolvedValue({ common: {} }),
@@ -59,7 +59,8 @@ describe("V1VacuumFeatures", () => {
 			adapter: adapterMock,
 			http_api: { storeFwFeaturesResult: vi.fn(), getFwFeaturesResult: vi.fn() },
 			ensureState: vi.fn().mockResolvedValue(undefined), // deps.ensureState
-			ensureFolder: vi.fn().mockResolvedValue(undefined),
+			setFolderNameAsync: vi.fn().mockResolvedValue(undefined),
+			setFolderNotExistsAsync: vi.fn().mockResolvedValue(undefined),
 			log: adapterMock.log,
 			config: { staticFeatures: [] }
 		} as unknown as FeatureDependencies;
@@ -200,7 +201,7 @@ describe("V1VacuumFeatures", () => {
 		const vacuum = await singleMap();
 		const send = requestsHandlerMock.sendRequest;
 		send.mockResolvedValueOnce(history).mockResolvedValueOnce([{ ...idle, lab_status: 0 }]);
-		vi.mocked(depsMock.ensureFolder).mockImplementationOnce(async () => {
+		vi.mocked(depsMock.setFolderNotExistsAsync).mockImplementationOnce(async () => {
 			await vacuum.updateStatus();
 		});
 		await vacuum.executeDeviceCommand("get_recover_maps");
@@ -585,9 +586,9 @@ describe("V1VacuumFeatures", () => {
 		await vacuum.updateMultiMapsList();
 
 		// Check Folder Creation
-		expect(depsMock.ensureFolder).toHaveBeenCalledWith("Devices.duid1.floors");
-		expect(depsMock.ensureFolder).toHaveBeenCalledWith("Devices.duid1.floors.0");
-		expect(depsMock.ensureFolder).toHaveBeenCalledWith("Devices.duid1.floors.1");
+		expect(depsMock.setFolderNotExistsAsync).toHaveBeenCalledWith("Devices.duid1.floors");
+		expect(depsMock.setFolderNotExistsAsync).toHaveBeenCalledWith("Devices.duid1.floors.0");
+		expect(depsMock.setFolderNotExistsAsync).toHaveBeenCalledWith("Devices.duid1.floors.1");
 
 		// Check States
 		// Floor 0

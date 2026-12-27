@@ -20,6 +20,7 @@ describe("Zeo One incremental A01 status", () => {
         const states = new Map<string, unknown>();
         const adapter = {
             http_api: { getRobotModel: vi.fn().mockReturnValue("roborock.wm.a102") },
+            setFolderNotExistsAsync: vi.fn().mockResolvedValue(undefined),
             ensureState: vi.fn().mockResolvedValue(undefined),
             setStateChanged: vi.fn(async (id: string, state: { val: unknown }) => { states.set(id, state.val); }),
             tryParseJson: Roborock.prototype.tryParseJson,
@@ -53,7 +54,7 @@ describe("Zeo One incremental A01 status", () => {
         const adapter = {
             language: "de",
             http_api: { getRobotModel: vi.fn().mockReturnValue("roborock.wm.a102") },
-            ensureFolder: vi.fn().mockResolvedValue(undefined),
+            setFolderNotExistsAsync: vi.fn().mockResolvedValue(undefined),
             ensureState: vi.fn().mockResolvedValue(undefined),
             setStateChanged: vi.fn(async (id: string, state: { val: unknown }) => { states.set(id, state.val); }),
             getStateAsync: vi.fn(async (id: string) => states.has(id) ? { val: states.get(id) } : null),
@@ -91,7 +92,7 @@ describe("Zeo One incremental A01 status", () => {
         const adapter = {
             language: "de",
             http_api: { getRobotModel: vi.fn().mockReturnValue("roborock.wm.a102") },
-            ensureFolder: vi.fn().mockResolvedValue(undefined),
+            setFolderNotExistsAsync: vi.fn().mockResolvedValue(undefined),
             ensureState: vi.fn(async (id: string, common: { type?: unknown }) => { stateTypes.set(id, common.type); }),
             setStateChanged: vi.fn(async (id: string, state: { val: unknown }) => { values.set(id, state.val); }),
             tryParseJson: Roborock.prototype.tryParseJson,
@@ -112,6 +113,7 @@ describe("Zeo One incremental A01 status", () => {
         const common = new Map<string, Record<string, unknown>>();
         const adapter = {
             http_api: { getRobotModel: vi.fn().mockReturnValue("roborock.wm.a102") },
+            setFolderNotExistsAsync: vi.fn().mockResolvedValue(undefined),
             ensureState: vi.fn(async (id: string, state: Record<string, unknown>) => { common.set(id, state); }),
             setStateChanged: vi.fn(async (id: string, state: { val: unknown }) => { values.set(id, state.val); }),
             tryParseJson: Roborock.prototype.tryParseJson,
@@ -158,7 +160,7 @@ describe("Zeo One incremental A01 status", () => {
         const adapter = {
             language: "de",
             http_api: { getRobotModel: vi.fn().mockReturnValue("roborock.wm.a102") },
-            ensureFolder: vi.fn().mockResolvedValue(undefined),
+            setFolderNotExistsAsync: vi.fn().mockResolvedValue(undefined),
             ensureState: vi.fn().mockResolvedValue(undefined),
             setStateChanged: vi.fn(async (id: string, state: { val: unknown }) => { values.set(id, state.val); }),
         };
@@ -177,7 +179,7 @@ describe("Zeo One incremental A01 status", () => {
         const adapter = {
             language: "de",
             http_api: { getRobotModel: vi.fn().mockReturnValue("roborock.wm.a102") },
-            ensureFolder: vi.fn().mockResolvedValue(undefined),
+            setFolderNotExistsAsync: vi.fn().mockResolvedValue(undefined),
             ensureState: vi.fn().mockResolvedValue(undefined),
             setStateChanged: vi.fn(async (id: string, state: { val: unknown }) => { values.set(id, state.val); }),
         };
@@ -190,6 +192,7 @@ describe("Zeo One incremental A01 status", () => {
         const writes = new Map<string, unknown>();
         const adapter = {
             http_api: { getRobotModel: vi.fn().mockReturnValue("roborock.wm.other") },
+            setFolderNotExistsAsync: vi.fn().mockResolvedValue(undefined),
             ensureState: vi.fn().mockResolvedValue(undefined),
             setStateChanged: vi.fn(async (id: string, state: { val: unknown }) => { writes.set(id, state.val); }),
             tryParseJson: Roborock.prototype.tryParseJson,
@@ -213,7 +216,7 @@ describe("Zeo One decoder guards", () => {
             const adapter = {
                 http_api: { getRobotModel: vi.fn().mockReturnValue("roborock.wm.a102") },
                 setStateChanged: vi.fn(async (id: string) => { writes.push(id); }),
-                ensureFolder: vi.fn().mockResolvedValue(undefined),
+                setFolderNotExistsAsync: vi.fn().mockResolvedValue(undefined),
                 ensureState: vi.fn().mockResolvedValue(undefined),
                 getStateAsync: vi.fn().mockResolvedValue(null),
             };
@@ -229,14 +232,14 @@ describe("Zeo One decoder guards", () => {
         const adapter = {
             http_api: { getRobotModel: vi.fn().mockReturnValue("roborock.wm.a102") },
             getStateAsync: vi.fn().mockResolvedValue(null),
-            ensureFolder: vi.fn(),
+            setFolderNotExistsAsync: vi.fn(),
         };
         const manager = new DeviceManager(adapter as any);
 
         await manager.updateZeoOneStatus("zeo-one", { "239": 75 });
 
         expect(adapter.getStateAsync).not.toHaveBeenCalled();
-        expect(adapter.ensureFolder).not.toHaveBeenCalled();
+        expect(adapter.setFolderNotExistsAsync).not.toHaveBeenCalled();
     });
 
     it("marks an unmapped temperature as a raw level without a Celsius unit", async () => {
@@ -245,7 +248,7 @@ describe("Zeo One decoder guards", () => {
         const adapter = {
             language: "de",
             http_api: { getRobotModel: vi.fn().mockReturnValue("roborock.wm.a102") },
-            ensureFolder: vi.fn().mockResolvedValue(undefined),
+            setFolderNotExistsAsync: vi.fn().mockResolvedValue(undefined),
             ensureState: vi.fn(async (id: string, common: Record<string, unknown>) => { commonByPath.set(id, common); }),
             setStateChanged: vi.fn(async (id: string, state: { val: unknown }) => { values.set(id, state.val); }),
             getStateAsync: vi.fn().mockResolvedValue(null),
@@ -291,7 +294,7 @@ describe("Zeo One writable commands through MQTT", () => {
                 getRobotModel: vi.fn().mockReturnValue("roborock.wm.a102"),
                 getMatchedLocalKeys: () => new Map([["zeo-one", "0011223344556677"]]),
             },
-            ensureFolder: vi.fn().mockResolvedValue(undefined),
+            setFolderNotExistsAsync: vi.fn().mockResolvedValue(undefined),
             ensureState: vi.fn().mockResolvedValue(undefined),
             setStateChanged: vi.fn(async (id: string, state: { val: unknown; ack: boolean }) => { states.set(id, state); }),
             setTimeout: (callback: () => void, ms: number) => setTimeout(callback, ms),

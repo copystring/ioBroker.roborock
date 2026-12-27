@@ -18,7 +18,7 @@ describe("registered vacuum model features", () => {
 			setStateChanged: vi.fn().mockResolvedValue(undefined),
 			setState: vi.fn(),
 			ensureState: vi.fn().mockResolvedValue(undefined),
-			ensureFolder: vi.fn().mockResolvedValue(undefined),
+			setFolderNotExistsAsync: vi.fn().mockResolvedValue(undefined),
 			getStateAsync: vi.fn().mockResolvedValue(undefined),
 			getStatesAsync: vi.fn().mockResolvedValue({}),
 			getObjectAsync: vi.fn().mockResolvedValue(undefined),
@@ -45,7 +45,7 @@ describe("registered vacuum model features", () => {
 			adapter: adapterMock,
 			http_api: adapterMock.http_api,
 			ensureState: vi.fn().mockResolvedValue(undefined),
-			ensureFolder: vi.fn().mockResolvedValue(undefined),
+			setFolderNotExistsAsync: vi.fn().mockResolvedValue(undefined),
 			log: adapterMock.log,
 			config: { staticFeatures: [] }
 		} as unknown as FeatureDependencies;

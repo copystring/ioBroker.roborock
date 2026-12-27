@@ -232,7 +232,10 @@ function createQ10FeatureHarness() {
 		ensureState: async (id: string, common: any) => {
 			await adapter.setObjectNotExistsAsync(id, { type: "state", common });
 		},
-		ensureFolder: async (id: string, name?: string) => {
+		setFolderNotExistsAsync: async (id: string) => {
+			await adapter.setObjectNotExistsAsync(id, { type: "folder", common: { name: id } });
+		},
+		setFolderNameAsync: async (id: string, name: string) => {
 			await adapter.setObjectNotExistsAsync(id, { type: "folder", common: { name: name ?? id } });
 		},
 		config: { staticFeatures: [] },

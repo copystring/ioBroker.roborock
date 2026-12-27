@@ -13,7 +13,7 @@ export class StationService {
 	}
 
 	public async initDockingStationStatus(): Promise<void> {
-		await this.stateWriter.ensureFolder("dockingStationStatus");
+		await this.stateWriter.setFolderNotExistsAsync("dockingStationStatus");
 
 		// Define status definitions with their respective translation keys for "Error/Maintenance" state (value 1)
 		const statusDefinitions: Record<string, string> = {

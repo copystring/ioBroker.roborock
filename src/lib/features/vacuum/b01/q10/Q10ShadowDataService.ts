@@ -119,8 +119,8 @@ export class Q10ShadowDataService {
 		const availableShadowConsumables = shadowConsumables.filter((entry) => entry.value !== undefined);
 		if (!availableShadowConsumables.length) return;
 
-		await this.stateWriter.ensureFolder("consumables");
-		await this.stateWriter.ensureFolder("resetConsumables");
+		await this.stateWriter.setFolderNotExistsAsync("consumables");
+		await this.stateWriter.setFolderNotExistsAsync("resetConsumables");
 
 		for (const entry of availableShadowConsumables) {
 			const remainingHours = this.normalizeQ10ShadowConsumableHours(entry.deviceName, entry.value);
@@ -196,7 +196,7 @@ export class Q10ShadowDataService {
 		if (!net81 || typeof net81 !== "object") return;
 
 		try {
-			await this.stateWriter.ensureFolder("networkInfo");
+			await this.stateWriter.setFolderNotExistsAsync("networkInfo");
 			const keys: Array<{ key: string; stateKey: string }> = [
 				{ key: "ipAdress", stateKey: "ipAdress" },
 				{ key: "mac", stateKey: "mac" },
@@ -222,7 +222,7 @@ export class Q10ShadowDataService {
 
 		try {
 			const floorsFolder = "floors";
-			await this.stateWriter.ensureFolder(floorsFolder);
+			await this.stateWriter.setFolderNotExistsAsync(floorsFolder);
 
 			for (const key of ["max_multi_map", "max_bak_map", "multi_map_count"]) {
 				if (resultItem[key] === undefined) continue;
@@ -242,7 +242,7 @@ export class Q10ShadowDataService {
 				const folder = `floors.${mapId}`;
 
 				await this.host.cleanupFloorMetadata(this.stateWriter.path(folder));
-				await this.stateWriter.ensureFolder(folder, name);
+				await this.stateWriter.setFolderNameAsync(folder, name);
 				await this.stateWriter.ensureAndSetValueState(`${folder}.name`, { name: "Floor Name", type: "string" }, name);
 
 				const addTime = m.add_time;
@@ -297,7 +297,7 @@ export class Q10ShadowDataService {
 
 		try {
 			this.q10AwaitingTimerListResult = false;
-			await this.stateWriter.ensureFolder("schedules");
+			await this.stateWriter.setFolderNotExistsAsync("schedules");
 			for (const timer of dpResult) {
 				if (!Array.isArray(timer) || timer.length < 3) continue;
 
@@ -305,7 +305,7 @@ export class Q10ShadowDataService {
 				const cron = Array.isArray(segments) ? segments[0] : "";
 				const folder = `schedules.${id}`;
 
-				await this.stateWriter.ensureFolder(folder);
+				await this.stateWriter.setFolderNotExistsAsync(folder);
 				await this.stateWriter.ensureAndSetState(`${folder}.enabled`, {
 					name: "Enabled",
 					type: "boolean",
@@ -331,7 +331,7 @@ export class Q10ShadowDataService {
 		if (!bytes || bytes.length < 4) return;
 
 		try {
-			await this.stateWriter.ensureFolder("schedules");
+			await this.stateWriter.setFolderNotExistsAsync("schedules");
 
 			const timerCount = bytes[3] ?? 0;
 			let offset = 4;
@@ -380,7 +380,7 @@ export class Q10ShadowDataService {
 				const weeks = this.q10WeekDataToWeekArray(weekData);
 				const mapName = mapId > 0 ? await this.resolveQ10FloorName(mapId) : "";
 
-				await this.stateWriter.ensureFolder(folder, timeText);
+				await this.stateWriter.setFolderNameAsync(folder, timeText);
 				await this.stateWriter.ensureAndSetValueState(`${folder}.enabled`, { name: "Enabled", type: "boolean", role: "switch" }, effective === 1);
 				await this.stateWriter.ensureAndSetValueState(`${folder}.locked`, { name: "Locked", type: "boolean" }, lock === 1);
 				await this.stateWriter.ensureAndSetValueState(`${folder}.time`, { name: "Start Time", type: "string", role: "text" }, timeText);
@@ -444,7 +444,7 @@ export class Q10ShadowDataService {
 		if (mapList.length === 0) return;
 
 		try {
-			await this.stateWriter.ensureFolder("floors");
+			await this.stateWriter.setFolderNotExistsAsync("floors");
 			for (const entry of mapList) {
 				if (!entry || typeof entry !== "object") continue;
 				const map = entry as Record<string, unknown>;
@@ -456,7 +456,7 @@ export class Q10ShadowDataService {
 				const folder = `floors.${mapIdText}`;
 
 				await this.host.cleanupFloorMetadata(this.stateWriter.path(folder));
-				await this.stateWriter.ensureFolder(folder, name);
+				await this.stateWriter.setFolderNameAsync(folder, name);
 				await this.stateWriter.ensureAndSetValueState(`${folder}.name`, { name: "Floor Name", type: "string" }, name);
 
 				const timestamp = map.timestamp;

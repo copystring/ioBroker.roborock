@@ -19,7 +19,7 @@ describe("A179Features", () => {
 			setState: vi.fn(),
 			delObjectAsync: vi.fn().mockResolvedValue(undefined),
 			ensureState: vi.fn().mockResolvedValue(undefined),
-			ensureFolder: vi.fn().mockResolvedValue(undefined),
+			setFolderNotExistsAsync: vi.fn().mockResolvedValue(undefined),
 			getStateAsync: vi.fn().mockImplementation(async (id: string) => id === "clientID" ? { val: "client-123" } : undefined),
 			getObjectAsync: vi.fn().mockResolvedValue(undefined),
 			extendObject: vi.fn().mockResolvedValue(undefined),
@@ -48,7 +48,7 @@ describe("A179Features", () => {
 			adapter: adapterMock,
 			http_api: adapterMock.http_api,
 			ensureState: vi.fn().mockResolvedValue(undefined),
-			ensureFolder: vi.fn().mockResolvedValue(undefined),
+			setFolderNotExistsAsync: vi.fn().mockResolvedValue(undefined),
 			log: adapterMock.log,
 			config: { staticFeatures: [] }
 		} as unknown as FeatureDependencies;
@@ -150,9 +150,9 @@ describe("A179Features", () => {
 		await feature.setupProtocolFeatures();
 		await feature.createCommandObjects();
 
-		expect(depsMock.ensureFolder).toHaveBeenCalledWith("Devices.duid1.commands");
-		expect(depsMock.ensureFolder).toHaveBeenCalledWith("Devices.duid1.queries");
-		expect(depsMock.ensureFolder).toHaveBeenCalledWith("Devices.duid1.settings");
+		expect(depsMock.setFolderNotExistsAsync).toHaveBeenCalledWith("Devices.duid1.commands");
+		expect(depsMock.setFolderNotExistsAsync).toHaveBeenCalledWith("Devices.duid1.queries");
+		expect(depsMock.setFolderNotExistsAsync).toHaveBeenCalledWith("Devices.duid1.settings");
 		expect(adapterMock.delObjectAsync).toHaveBeenCalledWith("Devices.duid1.commands.get_camera_status");
 		expect(adapterMock.delObjectAsync).toHaveBeenCalledWith("Devices.duid1.commands.set_camera_status");
 	});

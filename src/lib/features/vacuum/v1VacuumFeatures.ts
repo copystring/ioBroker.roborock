@@ -361,8 +361,8 @@ export class V1VacuumFeatures extends BaseDeviceFeatures {
 			}
 			const group = `mapBackups.${mode}`;
 			const folder = `Devices.${this.duid}.${group}`;
-			await this.deps.ensureFolder(`Devices.${this.duid}.mapBackups`);
-			await this.deps.ensureFolder(folder);
+			await this.deps.setFolderNotExistsAsync(`Devices.${this.duid}.mapBackups`);
+			await this.deps.setFolderNotExistsAsync(folder);
 			const methods = mode === "cloud" ? cloudMethods : mode === "manual" ? ["manual_bak_map", "recover_multi_map"] : ["get_recover_maps", "recover_map"];
 			for (const method of methods) {
 				const spec = { type: "boolean", role: "button", def: false, name: this.deps.adapter.translations[method] || method };
@@ -720,7 +720,7 @@ export class V1VacuumFeatures extends BaseDeviceFeatures {
 		const rest = { ...summary };
 		delete rest.records;
 
-		await this.deps.ensureFolder(`Devices.${this.duid}.cleaningInfo`);
+		await this.deps.setFolderNotExistsAsync(`Devices.${this.duid}.cleaningInfo`);
 		for (const key in rest) {
 			await this.processResultKey("cleaningInfo", key, rest[key]);
 		}
@@ -861,7 +861,7 @@ export class V1VacuumFeatures extends BaseDeviceFeatures {
 					const mapResult = await this.mapService.getCleaningRecordMap(startTime);
 					if (mapResult) {
 						const mapFolder = `records.${index}.map`;
-						await this.deps.ensureFolder(`Devices.${this.duid}.cleaningInfo.${mapFolder}`);
+						await this.deps.setFolderNotExistsAsync(`Devices.${this.duid}.cleaningInfo.${mapFolder}`);
 
 						const saveMap = async (suffix: string, name: string, val: string, role = "text.png") => {
 							await this.deps.ensureState(`Devices.${this.duid}.cleaningInfo.${mapFolder}.${suffix}`, { name, type: "string", role });
@@ -1014,7 +1014,7 @@ export class V1VacuumFeatures extends BaseDeviceFeatures {
 		try {
 			const timers = await this.deps.adapter.requestsHandler.sendRequest(this.duid, "get_timer", []);
 			if (Array.isArray(timers)) {
-				await this.deps.ensureFolder(`Devices.${this.duid}.schedules`);
+				await this.deps.setFolderNotExistsAsync(`Devices.${this.duid}.schedules`);
 				await Promise.all(timers.map(async (timer) => {
 					// timer structure: [id, enabled, [cron, [cmd, params], createTime]]
 					if (Array.isArray(timer) && timer.length >= 3) {
@@ -1023,7 +1023,7 @@ export class V1VacuumFeatures extends BaseDeviceFeatures {
 						const segments = timer[2];
 						const cron = Array.isArray(segments) ? segments[0] : "";
 
-						await this.deps.ensureFolder(`Devices.${this.duid}.schedules.${id}`);
+						await this.deps.setFolderNotExistsAsync(`Devices.${this.duid}.schedules.${id}`);
 
 						await this.deps.ensureState(`Devices.${this.duid}.schedules.${id}.enabled`, { name: "Enabled", type: "boolean", role: "switch", write: true });
 						await this.deps.adapter.setStateChanged(`Devices.${this.duid}.schedules.${id}.enabled`, { val: enabled, ack: true });

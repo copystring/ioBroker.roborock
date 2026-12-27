@@ -57,7 +57,7 @@ function setup(initialTransport: "TCP" | "MQTT", model = "roborock.vacuum.a159",
 	vi.spyOn(adapter.requestsHandler.messageParser, "buildPayload").mockResolvedValue("{}");
 	vi.spyOn(adapter.requestsHandler.messageParser, "buildRoborockMessage").mockResolvedValue(Buffer.from("frame"));
 
-	const vacuum = new TestVacuum({ adapter, advertisedPv: pv ?? undefined, config: {}, http_api: adapter.http_api, ensureState: async () => {}, ensureFolder: async () => {} } as never, DUID, model);
+	const vacuum = new TestVacuum({ adapter, advertisedPv: pv ?? undefined, config: {}, http_api: adapter.http_api, ensureState: async () => {}, setFolderNotExistsAsync: async () => {} } as never, DUID, model);
 	vi.spyOn(vacuum, "updateMap").mockResolvedValue(undefined);
 	const manager = new DeviceManager(adapter);
 	vi.spyOn(manager, "updateHomeDataDeviceStatus").mockResolvedValue(undefined);

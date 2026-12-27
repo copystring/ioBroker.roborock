@@ -626,6 +626,8 @@ export class http_api {
 						const res = await axios.get(p.picurl, { responseType: "arraybuffer" });
 						if (res.status === 200) {
 							const base64 = Buffer.from(res.data, "binary").toString("base64");
+							await this.adapter.setFolderNotExistsAsync("Products");
+							await this.adapter.setFolderNotExistsAsync(`Products.${safeId}`);
 							const stateId = `Products.${safeId}.image`;
 
 							await this.adapter.setObjectNotExistsAsync(stateId, {

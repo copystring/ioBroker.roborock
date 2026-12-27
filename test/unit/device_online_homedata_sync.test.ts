@@ -36,7 +36,7 @@ describe("device online state sync from HomeData", () => {
 			getDeviceProtocolVersion: vi.fn().mockResolvedValue("B01"),
 			catchError: vi.fn(),
 			ensureState: vi.fn().mockResolvedValue(undefined),
-			ensureFolder: vi.fn().mockResolvedValue(undefined),
+			setFolderNotExistsAsync: vi.fn().mockResolvedValue(undefined),
 			setStateChanged: vi.fn().mockResolvedValue(undefined),
 			setInterval: vi.fn((callback: () => Promise<void>) => {
 				tick = callback;
@@ -56,7 +56,7 @@ describe("device online state sync from HomeData", () => {
 
 		expect(adapter.http_api.updateHomeData).toHaveBeenCalledTimes(1);
 		expect(adapter.updateDeviceInfo).toHaveBeenCalledWith("duid-1", devices);
-		expect(adapter.ensureFolder).toHaveBeenCalledWith("Devices.duid-1.deviceStatus");
+		expect(adapter.setFolderNotExistsAsync).toHaveBeenCalledWith("Devices.duid-1.deviceStatus");
 		expect(adapter.setStateChanged).toHaveBeenCalledWith("Devices.duid-1.deviceStatus.122", { val: 100, ack: true });
 		expect(adapter.setStateChanged).toHaveBeenCalledWith("Devices.duid-1.deviceStatus.125", { val: 98, ack: true });
 		expect(adapter.setStateChanged).toHaveBeenCalledWith("Devices.duid-1.deviceStatus.battery", { val: 100, ack: true });
@@ -92,7 +92,7 @@ describe("device online state sync from HomeData", () => {
 				getDevices: () => devices,
 			},
 			ensureState: vi.fn().mockResolvedValue(undefined),
-			ensureFolder: vi.fn().mockResolvedValue(undefined),
+			setFolderNotExistsAsync: vi.fn().mockResolvedValue(undefined),
 			setStateChanged: vi.fn().mockResolvedValue(undefined),
 		};
 
@@ -101,7 +101,7 @@ describe("device online state sync from HomeData", () => {
 
 		await manager.updateHomeDataDeviceStatus("duid-1");
 
-		expect(adapter.ensureFolder).toHaveBeenCalledWith("Devices.duid-1.deviceStatus");
+		expect(adapter.setFolderNotExistsAsync).toHaveBeenCalledWith("Devices.duid-1.deviceStatus");
 		expect(adapter.ensureState).toHaveBeenCalledWith("Devices.duid-1.deviceStatus.200", expect.objectContaining({ type: "number" }));
 		expect(adapter.ensureState).toHaveBeenCalledWith("Devices.duid-1.deviceStatus.10005", expect.objectContaining({ type: "string" }));
 		expect(adapter.setStateChanged).toHaveBeenCalledWith("Devices.duid-1.deviceStatus.200", { val: 1, ack: true });
@@ -140,7 +140,7 @@ describe("device online state sync from HomeData", () => {
 				getRobotModel: vi.fn().mockReturnValue("roborock.wm.a102"),
 			},
 			ensureState: vi.fn().mockResolvedValue(undefined),
-			ensureFolder: vi.fn().mockResolvedValue(undefined),
+			setFolderNotExistsAsync: vi.fn().mockResolvedValue(undefined),
 			setStateChanged: vi.fn().mockResolvedValue(undefined),
 		};
 

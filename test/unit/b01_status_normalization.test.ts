@@ -6,7 +6,7 @@ function createDeps() {
 	const updateB01DeviceStatus = vi.fn();
 	const setStateChanged = vi.fn().mockResolvedValue(undefined);
 	const ensureState = vi.fn().mockResolvedValue(undefined);
-	const ensureFolder = vi.fn().mockResolvedValue(undefined);
+	const setFolderNotExistsAsync = vi.fn().mockResolvedValue(undefined);
 	const deps: FeatureDependencies = {
 		adapter: {
 			setTimeout, clearTimeout,
@@ -23,7 +23,7 @@ function createDeps() {
 		config: {} as any,
 		http_api: {} as any,
 		ensureState,
-		ensureFolder,
+		setFolderNotExistsAsync,
 		log: {
 			debug: vi.fn(),
 			warn: vi.fn(),

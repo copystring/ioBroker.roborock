@@ -78,7 +78,7 @@ describe("Features - State Creation", () => {
 			} as any,
 			http_api: {} as any,
 			config: {} as any,
-			ensureFolder: async (path: string) => mockAdapter.setObjectNotExistsAsync(path, { type: "folder" } as any),
+			setFolderNotExistsAsync: async (path: string) => mockAdapter.setObjectNotExistsAsync(path, { type: "folder" } as any),
 			ensureState: async (id: string, common: any) => mockAdapter.setObjectNotExistsAsync(id, { type: "state", common } as any),
 		};
 
@@ -125,7 +125,7 @@ describe("Features - State Creation", () => {
 			} as any,
 			http_api: {} as any,
 			config: {} as any,
-			ensureFolder: async (path: string) => mockAdapter.setObjectNotExistsAsync(path, { type: "folder" } as any),
+			setFolderNotExistsAsync: async (path: string) => mockAdapter.setObjectNotExistsAsync(path, { type: "folder" } as any),
 			ensureState: async (id: string, common: any) => mockAdapter.setObjectNotExistsAsync(id, { type: "state", common } as any),
 		};
 

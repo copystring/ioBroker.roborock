@@ -138,10 +138,10 @@ export class V1MapHistory {
 
 	private async publish(items: HistoryEntry[]): Promise<void> {
 		const entries = this.storageEnabled ? items : [];
-		const { adapter, ensureFolder, ensureState } = this.deps;
+		const { adapter, setFolderNotExistsAsync, setFolderNameAsync, ensureState } = this.deps;
 		const labels = adapter.translations;
 		const states: Record<string, string> = { "-1": labels.map_history_select || "Select a map" };
-		await ensureFolder(`${this.folder}.maps`);
+		await setFolderNotExistsAsync(`${this.folder}.maps`);
 		// Clear stale slots, including those left by a previous adapter instance.
 		const oldIds = new Set(this.entries.map(item => item.id));
 		if (!oldIds.size) {
@@ -160,7 +160,7 @@ export class V1MapHistory {
 			const name = id === 3 ? labels.manual_edit_map || "Manual edit" : labels.auto_update_map || "Automatic update";
 			states[id] = `${name} | ${new Date(time).toISOString()}`;
 			const path = `${this.folder}.maps.${id}`;
-			await ensureFolder(path, name);
+			await setFolderNameAsync(path, name);
 			await ensureState(`${path}.name`, { type: "string", role: "text", write: false });
 			await ensureState(`${path}.time`, { type: "number", role: "value.time", write: false });
 			await adapter.setStateChanged(`${path}.name`, { val: name, ack: true });

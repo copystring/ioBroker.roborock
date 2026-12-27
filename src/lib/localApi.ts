@@ -877,6 +877,11 @@ export class local_api {
 	private async ensureUdpDiscoveryStateObjects(): Promise<void> {
 		if (this.udpDiscoveryStateObjectsReady) return;
 		const prefix = local_api.UDP_DISCOVERY_STATE_PREFIX;
+		await this.adapter.setObjectNotExistsAsync(prefix, {
+			type: "channel",
+			common: { name: "UDP discovery" },
+			native: {},
+		});
 		await this.adapter.ensureState(`${prefix}.role`, { name: "UDP discovery role", type: "string", role: "text", read: true, write: false });
 		await this.adapter.ensureState(`${prefix}.instance`, { name: "UDP discovery instance lease", type: "string", role: "json", read: true, write: false });
 		await this.adapter.ensureState(`${prefix}.leader`, { name: "UDP discovery leader lease", type: "string", role: "json", read: true, write: false });

@@ -29,7 +29,8 @@ function createFeaturesForModel(adapter: Roborock, device: Device, robotModel: s
 		config: adapter.config,
 		http_api: adapter.http_api,
 		ensureState: adapter.ensureState.bind(adapter),
-		ensureFolder: adapter.ensureFolder.bind(adapter),
+		setFolderNotExistsAsync: adapter.setFolderNotExistsAsync.bind(adapter),
+		setFolderNameAsync: adapter.setFolderNameAsync.bind(adapter),
 		log: adapter.log,
 	};
 
@@ -603,7 +604,7 @@ export class DeviceManager {
 		const status = device.deviceStatus as Record<string, unknown>;
 		const statusPath = `Devices.${duid}.deviceStatus`;
 
-		await this.adapter.ensureFolder(statusPath);
+		await this.adapter.setFolderNotExistsAsync(statusPath);
 
 		for (const [attribute, value] of Object.entries(status)) {
 			if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") {
@@ -737,7 +738,7 @@ export class DeviceManager {
 		const soakByLevel: Record<number, number> = { 0: 0, 1: 5, 2: 10, 3: 15, 4: 20 };
 		const dryingDegreeByMode: Record<number, number> = { 0: 0, 1: 2, 2: 1, 3: 3 };
 
-		await this.adapter.ensureFolder(customProgramPath);
+		await this.adapter.setFolderNotExistsAsync(customProgramPath);
 		const states: Array<{ id: string; common: Partial<ioBroker.StateCommon>; value: ioBroker.StateValue }> = [
 			{
 				id: "program",
