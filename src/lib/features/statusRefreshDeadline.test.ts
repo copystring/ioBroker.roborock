@@ -19,7 +19,7 @@ describe("request/response refresh lifetime", () => {
 				return never();
 			} },
 		};
-		const feature = new Handler({ adapter, config: {}, http_api: {}, ensureState: vi.fn(), ensureFolder: vi.fn() } as never, "robot", "model", { staticFeatures: [] });
+		const feature = new Handler({ adapter, config: {}, http_api: {}, ensureState: vi.fn(), setFolderNotExistsAsync: vi.fn() } as never, "robot", "model", { staticFeatures: [] });
 		let failure: unknown;
 		const pending = feature.refreshStatus().catch(error => {
 			failure = error;
@@ -37,7 +37,7 @@ describe("request/response refresh lifetime", () => {
 			setTimeout, clearTimeout, rLog: vi.fn(),
 			requestsHandler: { sendRequest: async () => ({ state: 3, status: 3 }) },
 		};
-		const feature = new Handler({ adapter, config: {}, http_api: {}, ensureState: vi.fn(), ensureFolder: vi.fn() } as never, "robot", "model", { staticFeatures: [] });
+		const feature = new Handler({ adapter, config: {}, http_api: {}, ensureState: vi.fn(), setFolderNotExistsAsync: vi.fn() } as never, "robot", "model", { staticFeatures: [] });
 		vi.spyOn(feature, "detectAndApplyRuntimeFeatures").mockImplementation(never as never);
 		const controller = new AbortController();
 		let failure: unknown;

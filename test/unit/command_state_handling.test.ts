@@ -25,7 +25,7 @@ describe("command state handling", () => {
 				config: { sceneExecutionMode: "local" },
 				deviceFeatureHandlers: new Map([["duid1", handler]]),
 				ensuredSceneQueueStates: new Set<string>(),
-				ensureFolder: vi.fn().mockResolvedValue(undefined),
+				setFolderNotExistsAsync: vi.fn().mockResolvedValue(undefined),
 				ensureState: vi.fn().mockResolvedValue(undefined),
 				getStateAsync,
 				http_api: {

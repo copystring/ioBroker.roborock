@@ -99,8 +99,8 @@ export class V1MapService {
 		// Only create room states for segments that are on this map – ensures rooms are 100% assigned to this floor
 		if (mapResult.mapData && mapResult.mapData.IMAGE && mapResult.mapData.IMAGE.segments && Array.isArray(mapResult.mapData.IMAGE.segments.list)) {
 			const currentMapFlag = this.currentMapIndex;
-			await this.deps.ensureFolder(`Devices.${this.duid}.floors`);
-			await this.deps.ensureFolder(`Devices.${this.duid}.floors.${currentMapFlag}`);
+			await this.deps.setFolderNotExistsAsync(`Devices.${this.duid}.floors`);
+			await this.deps.setFolderNotExistsAsync(`Devices.${this.duid}.floors.${currentMapFlag}`);
 
 			for (const segment of mapResult.mapData.IMAGE.segments.list) {
 				const id = segment.id;
@@ -268,7 +268,7 @@ export class V1MapService {
 			}
 
 			// Ensure floors parent exists (single-map / empty multi-map devices may not get it from updateMultiMapsList)
-			await this.deps.ensureFolder(`Devices.${this.duid}.floors`);
+			await this.deps.setFolderNotExistsAsync(`Devices.${this.duid}.floors`);
 			await this.deps.ensureState(`Devices.${this.duid}.floors.cleanCount`, { name: "Clean count", type: "number", write: true, def: 1 });
 			return stored;
 		} catch (e: any) {
@@ -366,8 +366,8 @@ export class V1MapService {
 		const folder = `Devices.${this.duid}.mapBackups.manual.maps`;
 		const parent = `${folder}.${map.mapFlag}`;
 		const id = `${parent}.add_time`;
-		await this.deps.ensureFolder(folder);
-		await this.deps.ensureFolder(parent);
+		await this.deps.setFolderNotExistsAsync(folder);
+		await this.deps.setFolderNotExistsAsync(parent);
 		await this.adapter.extendObject(parent, { common: { name } });
 		await this.deps.ensureState(id, {
 			name: this.adapter.translations.map_backup_time || "Map backup time", type: "number", role: "value.time", write: false
@@ -393,7 +393,7 @@ export class V1MapService {
 			this.multiMaps = mapInfo;
 
 			if (mapInfo.length > 0) {
-				await this.deps.ensureFolder(`Devices.${this.duid}.floors`);
+				await this.deps.setFolderNotExistsAsync(`Devices.${this.duid}.floors`);
 
 				// Legacy: Global parameters from result[0] (e.g. max_multi_map)
 				if (result[0]) {
@@ -415,7 +415,7 @@ export class V1MapService {
 					maps[mapFlag] = name;
 
 					// Create folder for this floor (using mapFlag as stable ID)
-					await this.deps.ensureFolder(`Devices.${this.duid}.floors.${mapFlag}`);
+					await this.deps.setFolderNotExistsAsync(`Devices.${this.duid}.floors.${mapFlag}`);
 					await this.adapter.extendObject(`Devices.${this.duid}.floors.${mapFlag}`, { common: { name } });
 
 					// Create States

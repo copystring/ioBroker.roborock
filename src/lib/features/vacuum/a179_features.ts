@@ -2788,7 +2788,7 @@ export class A179Features extends V1VacuumFeatures {
 		const pruneLegacyTopLevelStates = resolvedOptions.pruneLegacyTopLevelStates ?? !flattenObject;
 		const normalized = unwrapSingleItemArray ? this.unwrapSingleItemArrays(payload) : payload;
 
-		await this.ensureFolderPath(folder);
+		await this.setFolderPathNotExistsAsync(folder);
 
 		if (normalized !== undefined) {
 			const jsonValue = typeof normalized === "string" ? normalized : JSON.stringify(normalized);
@@ -2868,7 +2868,7 @@ export class A179Features extends V1VacuumFeatures {
 	private async writeJsonState(relativePath: string, name: string, payload: unknown): Promise<void> {
 		const parts = relativePath.split(".");
 		if (parts.length > 1) {
-			await this.ensureFolderPath(parts.slice(0, -1).join("."));
+			await this.setFolderPathNotExistsAsync(parts.slice(0, -1).join("."));
 		}
 
 		const jsonValue = typeof payload === "string" ? payload : JSON.stringify(payload);
@@ -3253,7 +3253,7 @@ export class A179Features extends V1VacuumFeatures {
 		const backWashNewSmartSupported = firmwareFeatures.has(Z70_FEATURE_BACK_WASH_NEW_SMART);
 		const backWashMode = this.deriveBackWashMode(smartWashValue, washIntervalMinutes, backWashNewSmartSupported);
 
-		await this.ensureFolderPath("dockingStationStatus.smartWash");
+		await this.setFolderPathNotExistsAsync("dockingStationStatus.smartWash");
 		await this.stateWriter.ensureAndSetValueState("dockingStationStatus.smartWash.smartWash", {
 			name: "Smart Wash",
 			type: "number",
@@ -3299,7 +3299,7 @@ export class A179Features extends V1VacuumFeatures {
 		const hotWashTowelSupported = firmwareFeatures.has(Z70_FEATURE_HOT_WASH_TOWEL);
 		const soakAndWashSupported = firmwareFeatures.has(Z70_FEATURE_SOAK_AND_WASH);
 
-		await this.ensureFolderPath("dockingStationStatus.washTowel");
+		await this.setFolderPathNotExistsAsync("dockingStationStatus.washTowel");
 		await this.stateWriter.ensureAndSetValueState("dockingStationStatus.washTowel.hotWashTowelSupported", {
 			name: "Hot Wash Towel Supported",
 			type: "boolean"
@@ -3500,7 +3500,7 @@ export class A179Features extends V1VacuumFeatures {
 			return;
 		}
 
-		await this.ensureFolderPath(groupFolder);
+		await this.setFolderPathNotExistsAsync(groupFolder);
 		await this.stateWriter.ensureAndSetValueState(`${groupFolder}.${valueStateKey}`, {
 			name: valueStateName,
 			type: "number",
@@ -3658,12 +3658,12 @@ export class A179Features extends V1VacuumFeatures {
 		}
 	}
 
-	private async ensureFolderPath(relativePath: string): Promise<void> {
+	private async setFolderPathNotExistsAsync(relativePath: string): Promise<void> {
 		const parts = relativePath.split(".").filter(Boolean);
 		let current = "";
 		for (const part of parts) {
 			current = current ? `${current}.${part}` : part;
-			await this.stateWriter.ensureFolder(current);
+			await this.stateWriter.setFolderNotExistsAsync(current);
 		}
 	}
 

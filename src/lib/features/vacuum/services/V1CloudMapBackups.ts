@@ -33,10 +33,10 @@ export class V1CloudMapBackups {
 	}
 
 	private async publish(entries: CloudMapBackup[]): Promise<void> {
-		const { ensureFolder, ensureState, adapter } = this.deps;
+		const { setFolderNotExistsAsync, ensureState, adapter } = this.deps;
 		this.entries = [];
 		const base = `${this.folder}.maps`;
-		await ensureFolder(base);
+		await setFolderNotExistsAsync(base);
 		const old = await adapter.getStatesAsync(`${base}.*.backupTime`);
 		for (const path of Object.keys(old ?? {})) {
 			const id = path.split(".").at(-2);
@@ -46,7 +46,7 @@ export class V1CloudMapBackups {
 		}
 		for (const { mapId, name, backupTime } of entries) {
 			const path = `${base}.${mapId}`;
-			await ensureFolder(path);
+			await setFolderNotExistsAsync(path);
 			await ensureState(`${path}.name`, { type: "string", role: "text", write: false });
 			await ensureState(`${path}.backupTime`, { type: "number", role: "value.time", write: false });
 			await adapter.setStateChanged(`${path}.name`, { val: name, ack: true });

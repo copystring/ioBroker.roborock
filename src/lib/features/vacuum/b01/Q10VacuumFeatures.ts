@@ -282,11 +282,11 @@ export class Q10VacuumFeatures extends B01BaseVacuumFeatures {
 
 	private async ensureQ10Folders(): Promise<void> {
 		await Promise.all([
-			this.stateWriter.ensureFolder("consumables"),
-			this.stateWriter.ensureFolder("schedules"),
-			this.stateWriter.ensureFolder("floors"),
-			this.stateWriter.ensureFolder("cleaningInfo"),
-			this.stateWriter.ensureFolder("cleaningInfo.records")
+			this.stateWriter.setFolderNotExistsAsync("consumables"),
+			this.stateWriter.setFolderNotExistsAsync("schedules"),
+			this.stateWriter.setFolderNotExistsAsync("floors"),
+			this.stateWriter.setFolderNotExistsAsync("cleaningInfo"),
+			this.stateWriter.setFolderNotExistsAsync("cleaningInfo.records")
 		]);
 	}
 
@@ -513,7 +513,7 @@ export class Q10VacuumFeatures extends B01BaseVacuumFeatures {
 			await this.processStatus(resultObj);
 
 			if (resultObj.clean_time !== undefined || resultObj.clean_area !== undefined) {
-				await this.stateWriter.ensureFolder("cleaningInfo");
+				await this.stateWriter.setFolderNotExistsAsync("cleaningInfo");
 
 				if (resultObj.clean_time !== undefined) {
 					const raw = Number(resultObj.clean_time);

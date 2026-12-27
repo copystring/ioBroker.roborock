@@ -22,7 +22,7 @@ describe("V1ConsumableService", () => {
 				warn: vi.fn(),
 				info: vi.fn(),
 			},
-			ensureFolder: vi.fn().mockResolvedValue(undefined),
+			setFolderNotExistsAsync: vi.fn().mockResolvedValue(undefined),
 			ensureState: vi.fn().mockResolvedValue(undefined),
 			setStateChanged: vi.fn().mockResolvedValue(undefined),
 			translationManager: {
@@ -34,7 +34,7 @@ describe("V1ConsumableService", () => {
 		const mockDeps = {
 			adapter: mockAdapter,
 			log: mockAdapter.log,
-			ensureFolder: mockAdapter.ensureFolder,
+			setFolderNotExistsAsync: mockAdapter.setFolderNotExistsAsync,
 			ensureState: mockAdapter.ensureState,
 		} as unknown as FeatureDependencies;
 

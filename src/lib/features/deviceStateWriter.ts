@@ -10,12 +10,12 @@ export class DeviceStateWriter {
 		return relativePath ? `Devices.${this.duid}.${relativePath}` : `Devices.${this.duid}`;
 	}
 
-	public async ensureFolder(relativePath: string, name?: string): Promise<void> {
-		if (name === undefined) {
-			await this.deps.ensureFolder(this.path(relativePath));
-			return;
-		}
-		await this.deps.ensureFolder(this.path(relativePath), name);
+	public setFolderNotExistsAsync(relativePath: string): Promise<void> {
+		return this.deps.setFolderNotExistsAsync(this.path(relativePath));
+	}
+
+	public setFolderNameAsync(relativePath: string, name: string): Promise<void> {
+		return this.deps.setFolderNameAsync(this.path(relativePath), name);
 	}
 
 	public async ensureState(

@@ -17,7 +17,7 @@ describe("StationService", () => {
 		mockDeps = {
 			adapter: mockAdapter,
 			ensureState: vi.fn(),
-			ensureFolder: vi.fn(),
+			setFolderNotExistsAsync: vi.fn(),
 		};
 
 		service = new StationService(mockDeps, "test_duid");

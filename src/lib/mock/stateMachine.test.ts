@@ -29,7 +29,7 @@ describe("State Machine Deep Dive", () => {
 			ensureState: async (id: string, common: any) => {
 				await mockAdapter.setObjectNotExistsAsync(id, { type: "state", common });
 			},
-			ensureFolder: async (id: string) => {
+			setFolderNotExistsAsync: async (id: string) => {
 				await mockAdapter.setObjectNotExistsAsync(id, { type: "folder", common: { name: id } });
 			},
 			config: { staticFeatures: [] },

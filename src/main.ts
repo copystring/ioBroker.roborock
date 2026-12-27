@@ -10,6 +10,7 @@ import { commitInfo } from "./lib/commitInfo";
 // --- API & Helper Imports ---
 import { AppPluginManager } from "./lib/AppPluginManager";
 import { B01Variant, getB01VariantFromModel } from "./lib/b01Variant";
+import { FolderStore } from "./lib/folderStore";
 import { DeviceManager } from "./lib/deviceManager";
 import { BaseDeviceFeatures } from "./lib/features/baseDeviceFeatures";
 import { A01StatusRefresh } from "./lib/a01StatusRefresh";
@@ -188,6 +189,10 @@ export class Roborock extends utils.Adapter {
 		this.isInitializing = true;
 
 		this.on("ready", this.onReady.bind(this));
+		this.on("objectChange", (id, obj) => {
+			const prefix = `${this.namespace}.`;
+			if (id.startsWith(prefix)) this.folders?.onChange(id.slice(prefix.length), obj);
+		});
 		this.on("stateChange", this.onStateChange.bind(this));
 		this.on("message", this.onMessage.bind(this));
 		this.on("unload", this.onUnload.bind(this));
@@ -752,7 +757,7 @@ export class Roborock extends utils.Adapter {
 
 	private async ensureSceneQueueState(duid: string): Promise<void> {
 		if (this.ensuredSceneQueueStates.has(duid)) return;
-		await this.ensureFolder(`Devices.${duid}.programs`);
+		await this.setFolderNotExistsAsync(`Devices.${duid}.programs`);
 		await this.ensureState(this.getSceneQueueStateId(duid), {
 			name: "Local scene queue",
 			type: "string",
@@ -1673,7 +1678,8 @@ export class Roborock extends utils.Adapter {
 	 * Creates base adapter objects (Folders, States).
 	 */
 	async setupBasicObjects() {
-		await this.setObjectNotExistsAsync("Devices", { type: "folder", common: { name: "Devices" }, native: {} });
+		await this.subscribeObjectsAsync("*");
+		await this.setFolderNotExistsAsync("Devices");
 		await this.ensureState("UserData", { name: "UserData string", write: false });
 		await this.ensureState("HomeData", { name: "HomeData string", write: false });
 		await this.ensureState("clientID", { name: "Client ID", write: false });
@@ -1726,12 +1732,8 @@ export class Roborock extends utils.Adapter {
 				if (!programs[duid]) programs[duid] = {};
 				programs[duid][id] = name;
 
-				await this.ensureFolder(`Devices.${duid}.programs`);
-				await this.setObjectNotExistsAsync(`Devices.${duid}.programs.${id}`, {
-					type: "folder",
-					common: { name },
-					native: {},
-				});
+				await this.setFolderNotExistsAsync(`Devices.${duid}.programs`);
+				await this.setFolderNotExistsAsync(`Devices.${duid}.programs.${id}`, name);
 
 				await this.ensureState(`Devices.${duid}.programs.${id}.enabled`, { name: "Enabled", type: "boolean" });
 				this.setState(`Devices.${duid}.programs.${id}.enabled`, enabled, true);
@@ -1783,6 +1785,8 @@ export class Roborock extends utils.Adapter {
 		const device = devices.find((d) => d.duid === duid);
 		if (!device) return;
 
+		const infoPath = `Devices.${duid}.deviceInfo`;
+		await this.setFolderNotExistsAsync(infoPath);
 		const raw = device as unknown as Record<string, unknown>;
 		for (const attr of Object.keys(raw)) {
 			let value: ioBroker.StateValue = raw[attr] as ioBroker.StateValue;
@@ -1800,8 +1804,8 @@ export class Roborock extends utils.Adapter {
 			} else {
 				common.type = typeof finalValue as ioBroker.CommonType;
 			}
-			await this.ensureState(`Devices.${duid}.deviceInfo.${attr}`, common);
-			await this.setStateChanged(`Devices.${duid}.deviceInfo.${attr}`, { val: finalValue, ack: true });
+			await this.ensureState(`${infoPath}.${attr}`, common);
+			await this.setStateChanged(`${infoPath}.${attr}`, { val: finalValue, ack: true });
 		}
 	}
 
@@ -1818,6 +1822,7 @@ export class Roborock extends utils.Adapter {
 			this.rLog("HTTP", duid, "Debug", undefined, undefined, `[checkForNewFirmware] Result: ${JSON.stringify(update)}`, "debug");
 
 			if (update.data.result) {
+				await this.setFolderNotExistsAsync(`Devices.${duid}.updateStatus`);
 				for (const state in update.data.result) {
 					const value = update.data.result[state];
 					await this.ensureState(`Devices.${duid}.updateStatus.${state}`, { type: typeof value as ioBroker.CommonType });
@@ -1975,47 +1980,17 @@ export class Roborock extends utils.Adapter {
 		return undefined;
 	}
 
-	/**
-	 * Creates a folder if it doesn't exist, applying translations.
-	 */
-	async ensureFolder(path: string, customName?: string | ioBroker.StringOrTranslated) {
-		const attribute = path.split(".").pop() || path;
-		const name = customName || this.translations[attribute] || attribute;
+	private folders?: FolderStore;
 
-		let oldObj: ioBroker.Object | null | undefined;
-		try {
-			oldObj = await this.getObjectAsync(path);
-		} catch {
-			oldObj = null; // Does not exist
-		}
+	public setFolderNotExistsAsync(path: string, defaultName?: ioBroker.StringOrTranslated): Promise<void> {
+		const key = path.split(".").pop() || path;
+		this.folders ??= new FolderStore(this);
+		return this.folders.create(path, defaultName ?? this.translations[key] ?? key);
+	}
 
-		const folderObject = {
-			type: "folder" as const,
-			common: {
-				name: name
-			},
-			native: {}
-		};
-
-		if (!oldObj) {
-			await this.setObjectNotExistsAsync(path, {
-				...folderObject
-			});
-		} else if (oldObj.type !== "folder") {
-			await this.extendObject(path, folderObject);
-		} else if (customName !== undefined) {
-			// Only update name when explicitly passed; avoid overwriting with path segment when ensuring existence (issue #1140)
-			const currentName = oldObj.common.name;
-			const isDifferent = JSON.stringify(currentName) !== JSON.stringify(name);
-
-			if (isDifferent) {
-				try {
-					await this.extendObject(path, { common: { name } });
-				} catch (e: unknown) {
-					this.rLog("System", null, "Error", undefined, undefined, `Failed to update folder name for ${path}: ${this.errorMessage(e)}`, "error");
-				}
-			}
-		}
+	public setFolderNameAsync(path: string, name: ioBroker.StringOrTranslated): Promise<void> {
+		this.folders ??= new FolderStore(this);
+		return this.folders.setName(path, name);
 	}
 
 	/**
@@ -2134,7 +2109,7 @@ export class Roborock extends utils.Adapter {
 			for (const [key, value] of Object.entries(obj)) {
 				const path = `${basePath}.${key}`;
 				if (typeof value === "object" && value !== null && !Array.isArray(value)) {
-					await this.ensureFolder(path);
+					await this.setFolderNotExistsAsync(path);
 					await processNested(path, value as Record<string, unknown>);
 				} else {
 					const val = typeof value === "object" || value === null ? JSON.stringify(value) : (value as ioBroker.StateValue);
@@ -2144,6 +2119,7 @@ export class Roborock extends utils.Adapter {
 			}
 		};
 
+		const statusPath = `Devices.${duid}.deviceStatus`;
 		for (const [id, value] of Object.entries(response.dps)) {
 			let parsedValue = value;
 			let isJson = false;
@@ -2161,10 +2137,11 @@ export class Roborock extends utils.Adapter {
 
 			if (isJson && typeof parsedValue === "object" && parsedValue !== null) {
 				const basePath = `Devices.${duid}.${id}`; // Use ID as folder name
-				await this.ensureFolder(basePath);
+				await this.setFolderNotExistsAsync(basePath);
 				await processNested(basePath, parsedValue as Record<string, unknown>);
 			} else {
-				const path = `Devices.${duid}.deviceStatus.${id}`;
+				await this.setFolderNotExistsAsync(statusPath);
+				const path = `${statusPath}.${id}`;
 				const common = this.deviceManager.getRawDeviceStatusCommon(duid, id, determineType(value), response.dps);
 				await this.ensureState(path, common);
 				await this.setStateChanged(path, { val: parsedValue as ioBroker.StateValue, ack: true });

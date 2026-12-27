@@ -137,7 +137,7 @@ export class B01MapService {
 		const mapBase64 = mapResult.mapBase64 || mapResult.mapBase64Clean;
 		const mapBase64Clean = mapResult.mapBase64Clean ?? mapResult.mapBase64;
 
-		await this.stateWriter.ensureFolder("map");
+		await this.stateWriter.setFolderNotExistsAsync("map");
 
 		if (mapData) {
 			const q10MapId = Number(mapData?.q10SourceData?.mapId);
@@ -190,12 +190,12 @@ export class B01MapService {
 			const result = await this.deps.adapter.requestsHandler.sendRequest(this.duid, "service.get_map_list", {});
 			const mapList = (result && typeof result === "object" && (result as any).map_list) || (result && typeof result === "object" && (result as any).data?.map_list);
 			if (!Array.isArray(mapList) || mapList.length === 0) return;
-			await this.stateWriter.ensureFolder("floors");
+			await this.stateWriter.setFolderNotExistsAsync("floors");
 			for (const map of mapList) {
 				const mapId = map.id;
 				const name = map.name || `Map ${mapId}`;
 				const folder = `floors.${mapId}`;
-				await this.stateWriter.ensureFolder(folder, name);
+				await this.stateWriter.setFolderNameAsync(folder, name);
 				await this.stateWriter.ensureAndSetValueState(`${folder}.name`, { name: "Floor Name", type: "string" }, name);
 				await this.stateWriter.ensureAndSetValueState(`${folder}.mapFlag`, { name: "Map ID", type: "number" }, mapId);
 			}
@@ -234,7 +234,7 @@ export class B01MapService {
 			await this.updateSummaryState("clean_area", sd.total_area);
 			await this.updateSummaryState("clean_count", sd.total_count);
 
-			await this.deps.ensureFolder(`Devices.${this.duid}.cleaningInfo.records`);
+			await this.deps.setFolderNotExistsAsync(`Devices.${this.duid}.cleaningInfo.records`);
 			const recordList = sd.record_list;
 			const limit = 20;
 
@@ -260,7 +260,7 @@ export class B01MapService {
 				if (!detail) continue;
 
 				const index = i;
-				await this.deps.ensureFolder(`Devices.${this.duid}.cleaningInfo.records.${index}`);
+				await this.deps.setFolderNotExistsAsync(`Devices.${this.duid}.cleaningInfo.records.${index}`);
 				await this.processRecordAttributes(index, detail);
 
 				if (detail.record_map_url || detail.url || recordItem.url) {
@@ -455,7 +455,7 @@ export class B01MapService {
 		}
 		const floorFolder = `floors.${floorID}`;
 		// Guarantee folder exists before writing room states (updateMultiMapsList may have failed, returned empty, or floorID may not be in API list)
-		await this.stateWriter.ensureFolder(floorFolder);
+		await this.stateWriter.setFolderNotExistsAsync(floorFolder);
 
 		// We assume mappedRooms is [{ id: 10, name: "Living Room" }, ...] or [{ roomId: 10, roomName: "Living Room" }, ...]
 

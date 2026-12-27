@@ -24,7 +24,7 @@ function createDeps(): FeatureDependencies {
 		adapter,
 		http_api: adapter.http_api,
 		ensureState: vi.fn().mockResolvedValue(undefined),
-		ensureFolder: vi.fn().mockResolvedValue(undefined),
+		setFolderNotExistsAsync: vi.fn().mockResolvedValue(undefined),
 		log: adapter.log,
 		config: { staticFeatures: [] }
 	} as unknown as FeatureDependencies;

@@ -54,7 +54,8 @@ export interface FeatureDependencies {
 	config: Roborock["config"];
 	http_api: Roborock["http_api"];
 	ensureState: Roborock["ensureState"];
-	ensureFolder: Roborock["ensureFolder"];
+	setFolderNotExistsAsync: Roborock["setFolderNotExistsAsync"];
+	setFolderNameAsync: Roborock["setFolderNameAsync"];
 	log: Roborock["log"];
 	// Add other dependencies if needed
 }
@@ -349,7 +350,7 @@ export abstract class BaseDeviceFeatures {
 		for (const [folderName, groupCommands] of Object.entries(commandGroups)) {
 			const folderPath = `Devices.${this.duid}.${folderName}`;
 			try {
-				await this.deps.ensureFolder(folderPath);
+				await this.deps.setFolderNotExistsAsync(folderPath);
 			} catch (e: unknown) {
 				this.deps.adapter.rLog("System", this.duid, "Error", undefined, undefined, `Failed to ensure commands folder ${folderPath}: ${this.deps.adapter.errorMessage(e)}`, "error");
 				return;
@@ -655,7 +656,7 @@ export abstract class BaseDeviceFeatures {
 					resultObj = await mapper(resultObj);
 				}
 
-				await this.deps.ensureFolder(`Devices.${this.duid}.${folder}`);
+				await this.deps.setFolderNotExistsAsync(`Devices.${this.duid}.${folder}`);
 
 				for (const key in resultObj) {
 					await this.processResultKey(folder, key, resultObj[key]);
