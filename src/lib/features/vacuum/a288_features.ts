@@ -59,4 +59,12 @@ export class A288Features extends V1VacuumFeatures {
 	constructor(dependencies: FeatureDependencies, duid: string) {
 		super(dependencies, duid, "roborock.vacuum.a288", a288Config, PROFILE_A288);
 	}
+
+	public override async getCommandParams(method: string, params?: unknown, id?: string): Promise<unknown> {
+		// Keep the existing ioBroker buttons, but send the Saros 20 dryer RPC.
+		if (method === "app_start_mop_drying" || method === "app_stop_mop_drying") {
+			return { method: "app_set_dryer_status", params: { status: method === "app_start_mop_drying" ? 1 : 0 } };
+		}
+		return super.getCommandParams(method, params, id);
+	}
 }

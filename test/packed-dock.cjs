@@ -39,4 +39,20 @@ test('packed a288 registers all five dock buttons before the first network poll'
         'app_start_wash', 'app_stop_wash'];
     assert.deepEqual(buttons.filter(key => spec(key)?.role !== 'button' || spec(key)?.type !== 'boolean'
         || !states.has(`Devices.fixture.commands.${key}`)), [], 'Missing dock buttons in npm artifact');
+
+    // The existing ioBroker buttons must send numeric dryer states, not toggle blindly.
+    const { requestsHandler } = load('./src/lib/requestsHandler.ts');
+    const sent = [];
+    const transport = {
+        adapter,
+        sendRequest: async (_, method, params) => { sent.push({ method, params }); },
+        _processResult: noop,
+    };
+    for (const button of ['app_start_mop_drying', 'app_stop_mop_drying']) {
+        await requestsHandler.prototype.command.call(transport, handler, 'fixture', button, true);
+    }
+    assert.deepEqual(sent, [
+        { method: 'app_set_dryer_status', params: { status: 1 } },
+        { method: 'app_set_dryer_status', params: { status: 0 } },
+    ]);
 });
