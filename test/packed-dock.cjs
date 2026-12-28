@@ -31,7 +31,7 @@ async function checkDock(model, protocol) {
         },
     };
     const handler = new Model({ adapter, log, config: adapter.config, http_api: adapter.http_api,
-        ensureState: async id => { states.add(id); }, ensureFolder: async () => {},
+        ensureState: async id => { states.add(id); }, ensureFolder: async () => {}, setFolderNotExistsAsync: async () => {},
     }, 'fixture');
     handler.protocolVersion = protocol;
     await handler.initialize(false);
