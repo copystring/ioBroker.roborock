@@ -4,6 +4,7 @@ import { BASE_FAN, BASE_MOP, BASE_WATER, V1VacuumFeatures, VacuumProfile } from 
 
 // Roborock Saros 20 / Saros 20X (a288)
 const PROFILE_A288: VacuumProfile = {
+	usesDryerStatusRpc: true,
 	name: "Roborock Saros 20 (a288)",
 	features: {
 		maxSuctionValue: 110,

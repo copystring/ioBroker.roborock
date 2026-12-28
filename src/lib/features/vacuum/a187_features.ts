@@ -3,6 +3,7 @@ import { RegisterModel, DeviceModelConfig, FeatureDependencies } from "../baseDe
 import { Feature } from "../features.enum";
 
 const PROFILE_A187: VacuumProfile = {
+	usesDryerStatusRpc: true,
 	name: "Roborock Qrevo Edge Series (a187)",
 	features: {
 		maxSuctionValue: 108,

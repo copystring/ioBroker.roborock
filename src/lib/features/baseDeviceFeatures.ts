@@ -124,7 +124,7 @@ export abstract class BaseDeviceFeatures {
 	};
 
 	// --- Metadata Key for Feature Registry ---
-	// Unique symbol for registry on prototype
+	// Standard decorators initialize each instance.
 	public static readonly FEATURE_METADATA_KEY = Symbol.for("roborock.featureRegistry");
 
 	/**
@@ -132,16 +132,26 @@ export abstract class BaseDeviceFeatures {
 	 * @param feature The Feature enum key.
 	 */
 	public static DeviceFeature(feature: Feature) {
-		return function (target: any, propertyKey: string) {
-			// 'target' is the prototype
-			let registry: Map<Feature, string> = target[BaseDeviceFeatures.FEATURE_METADATA_KEY];
-			if (!registry) {
-				registry = new Map();
-				// Store on prototype
-				target[BaseDeviceFeatures.FEATURE_METADATA_KEY] = registry;
+		return function (_method: object, key: ClassMethodDecoratorContext<object>) {
+			// Standard decorators receive the method itself, not its owning prototype.
+			const name = key.name;
+			if (typeof name !== "string" || key.private || key.static) {
+				throw new TypeError("Device features require named, non-private instance methods");
 			}
-			registry.set(feature, propertyKey);
+			key.addInitializer(function () {
+				BaseDeviceFeatures.registerFeature(this, feature, name);
+			});
 		};
+	}
+
+	private static registerFeature(target: object, feature: Feature, name: string): void {
+		const key = BaseDeviceFeatures.FEATURE_METADATA_KEY;
+		const owner = target as Record<symbol, Map<Feature, string>>;
+		// Extend inherited registrations without changing another handler's registry.
+		if (!Object.hasOwn(owner, key)) {
+			owner[key] = new Map(owner[key]);
+		}
+		owner[key].set(feature, name);
 	}
 
 	// --- Feature Registry (Instance Based via Metadata) ---
