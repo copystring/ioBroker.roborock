@@ -21,6 +21,7 @@ export const BASE_MOP = { 300: "Standard", 301: "Deep", 303: "Deep+" };
 
 // --- Profile Interface ---
 export interface VacuumProfile {
+	usesDryerStatusRpc?: boolean;
 	mappings: {
 		fan_power: Record<number, string>;
 		mop_mode?: Record<number, string>;
@@ -414,6 +415,10 @@ export class V1VacuumFeatures extends BaseDeviceFeatures {
 	}
 
 	public override async getCommandParams(method: string, params?: unknown, id?: string): Promise<unknown> {
+		if (this.profile.usesDryerStatusRpc && (method === "app_start_mop_drying" || method === "app_stop_mop_drying")) {
+			return { method: "app_set_dryer_status", params: { status: method === "app_start_mop_drying" ? 1 : 0 } };
+		}
+
 		if (method === "resolve_error") {
 			return this.getResolveErrorParams();
 		}

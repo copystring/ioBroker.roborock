@@ -11,8 +11,12 @@ require.cache[canvas] = { loaded: true, exports: {} };
 load('./src/lib/features/vacuum/index.ts');
 const { BaseDeviceFeatures } = load('./src/lib/features/baseDeviceFeatures.ts');
 
-test('packed a288 registers all five dock buttons before the first network poll', async () => {
-    const Model = BaseDeviceFeatures.getRegisteredModelClass('roborock.vacuum.a288');
+for (const [model, protocol] of [['a288', 'L01'], ['a187', '1.0']]) {
+    test(`packed ${model} registers dock buttons and sends explicit dryer states`, () => checkDock(model, protocol));
+}
+
+async function checkDock(model, protocol) {
+    const Model = BaseDeviceFeatures.getRegisteredModelClass(`roborock.vacuum.${model}`);
     assert.equal(typeof Model, 'function');
     const states = new Set();
     const errors = [];
@@ -29,7 +33,7 @@ test('packed a288 registers all five dock buttons before the first network poll'
     const handler = new Model({ adapter, log, config: adapter.config, http_api: adapter.http_api,
         ensureState: async id => { states.add(id); }, ensureFolder: async () => {},
     }, 'fixture');
-    handler.protocolVersion = 'L01';
+    handler.protocolVersion = protocol;
     await handler.initialize(false);
     assert.deepEqual(errors, []);
     const spec = key => handler.getCommandSpec('commands', key);
@@ -55,4 +59,4 @@ test('packed a288 registers all five dock buttons before the first network poll'
         { method: 'app_set_dryer_status', params: { status: 1 } },
         { method: 'app_set_dryer_status', params: { status: 0 } },
     ]);
-});
+}
