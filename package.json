@@ -74,6 +74,7 @@
     },
     "mocha": {
       "diff": "^8.0.4",
+      "glob": "^15.0.20",
       "serialize-javascript": "^7.0.5"
     },
     "mocha@11.7.5": {
