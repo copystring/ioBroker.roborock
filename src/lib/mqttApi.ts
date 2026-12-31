@@ -11,6 +11,8 @@ import { MapDecryptor as B01MapDecryptor } from "./map/b01/MapDecryptor";
 import { ROBOROCK_PROTO_STR } from "./map/b01/roborock_proto";
 import { B01ChunkAssembler } from "./B01ChunkAssembler";
 import { PhotoManager } from "./PhotoManager";
+import { isClassicV1 } from "./v1StatusSync";
+import type { FramePosition } from "./frameOrder";
 
 let cachedB01RobotMapType: protobuf.Type | null = null;
 
@@ -169,6 +171,7 @@ export class mqtt_api {
 	private setConnected(connected: boolean): void {
 		if (this.connected === connected) return;
 		this.connected = connected;
+		if (!connected) this.adapter.deviceManager?.resetStatusSync?.();
 		this.adapter.rLog("MQTT", null, "Info", undefined, undefined, connected ? "MQTT subscription active." : "MQTT subscription offline.", "info");
 		this.adapter.onMqttConnectionChange(connected);
 	}
@@ -439,9 +442,21 @@ export class mqtt_api {
 
 			if (!dps102 || typeof dps102 !== "object") return;
 
+			// V1 devices report a new state by themselves: { dps: { "121": <state> } }
+			const pushedState = parsed.dps?.["121"];
+			const hasReport = isClassicV1(data.version) && parsed.dps?.["142"] !== undefined;
+			if (hasReport) {
+				await handler?.receiveStatusReport?.(parsed.dps["142"], data).catch(() => {
+					this.adapter.rLog("MQTT", duid, "<-", data.version, String(data.protocol), "Failed to apply status report", "warn");
+				});
+			}
+			if (isClassicV1(data.version) && typeof pushedState === "number") {
+				await this.adapter.deviceManager.handlePushedState(duid, pushedState, data);
+			}
+
 			const pendingRequest = this.adapter.pendingRequests.get(dps102.id);
 			if (pendingRequest) {
-				await this.resolveProtocol102Request(duid, data.protocol, dps102, pendingRequest);
+				await this.resolveProtocol102Request(duid, data.protocol, dps102, pendingRequest, data);
 			}
 
 			let handledByQ10 = false;
@@ -449,7 +464,7 @@ export class mqtt_api {
 				handledByQ10 = await this.q10DpDispatcher.dispatchProtocol102(duid, parsed, dps102, q10Processor);
 			}
 
-			if (!pendingRequest && !this.adapter.requestsHandler.isRequestRecentlyFinished(dps102.id) && !handledByQ10) {
+			if (!pendingRequest && !this.adapter.requestsHandler.isRequestRecentlyFinished(dps102.id) && !handledByQ10 && !hasReport) {
 				const version = data.version || await this.adapter.getDeviceProtocolVersion(duid).catch(() => "1.0");
 				this.adapter.rLog("MQTT", duid, "<-", version, String(data.protocol), payloadStr, "debug");
 			}
@@ -458,17 +473,17 @@ export class mqtt_api {
 		}
 	}
 
-	private async resolveProtocol102Request(duid: string, protocol: number, dps102: any, pending: any): Promise<void> {
+	private async resolveProtocol102Request(duid: string, protocol: number, dps102: any, pending: any, frame: FramePosition): Promise<void> {
 		const isBinaryDataMethod = ["get_map_v1", "get_clean_record_map", "get_photo"].includes(pending.method);
 
 		if (isBinaryDataMethod) {
 			const isSuccessOk = dps102.result === "ok" || (Array.isArray(dps102.result) && dps102.result[0] === "ok");
 			if (isSuccessOk) {
 			} else {
-				this.adapter.requestsHandler.resolvePendingRequest(dps102.id, dps102.result, protocol, duid, "MQTT");
+				this.adapter.requestsHandler.resolvePendingRequest(dps102.id, dps102.result, protocol, duid, "MQTT", undefined, frame);
 			}
 		} else {
-			this.adapter.requestsHandler.resolvePendingRequest(dps102.id, dps102.result, protocol, duid, "MQTT");
+			this.adapter.requestsHandler.resolvePendingRequest(dps102.id, dps102.result, protocol, duid, "MQTT", undefined, frame);
 		}
 	}
 
@@ -491,7 +506,7 @@ export class mqtt_api {
 
 			const pendingRequest = this.adapter.pendingRequests.get(inner.id);
 			if (pendingRequest) {
-				await this.resolveProtocol102Request(duid, 101, inner, pendingRequest);
+				await this.resolveProtocol102Request(duid, 101, inner, pendingRequest, data);
 			}
 		} catch (e) {
 			this.adapter.rLog("MQTT", duid, "Error", "101", undefined, `Failed to parse Protocol 101 response: ${e}`, "error");

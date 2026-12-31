@@ -61,6 +61,7 @@ function setup(cachedSession = true) {
 		getStateAsync: async (id: string) => cachedSession && id === "UserData" ? { val: JSON.stringify(session) } : null,
 		setState: remember,
 		setStateChanged: remember, ensureState: async () => {},
+		setObjectNotExistsAsync: vi.fn().mockResolvedValue(undefined),
 		rLog: vi.fn(), setupBasicObjects: async () => {}, ensureClientID: async () => "test",
 		downloadAssetsForAccountModels: async () => {}, processScenes: async () => {},
 		resumeSceneQueues: async () => {}, start_go2rtc: async () => {},
@@ -88,6 +89,22 @@ describe("adapter startup recovery", () => {
 		vi.clearAllTimers();
 		vi.useRealTimers();
 		vi.restoreAllMocks();
+	});
+
+	it("invalidates deleted folders in this namespace only", async () => {
+		const { adapter } = setup();
+		const subscribe = vi.fn().mockResolvedValue(undefined);
+		Object.assign(adapter, { namespace: "roborock.0", subscribeObjectsAsync: subscribe });
+		await Roborock.prototype.setupBasicObjects.call(adapter);
+		expect(subscribe).toHaveBeenCalledWith("*");
+		const path = "Devices.test.deviceInfo";
+		await adapter.setFolderNotExistsAsync(path);
+		adapter.emit("objectChange", "roborock.1.Devices.test", null);
+		await adapter.setFolderNotExistsAsync(path);
+		expect(adapter.setObjectNotExistsAsync).toHaveBeenCalledTimes(2);
+		adapter.emit("objectChange", "roborock.0.Devices.test", null);
+		await adapter.setFolderNotExistsAsync(path);
+		expect(adapter.setObjectNotExistsAsync).toHaveBeenCalledTimes(3);
 	});
 
 	it("recovers from DNS failure without reporting connected early or duplicating the device poll", async () => {
@@ -170,6 +187,9 @@ describe("adapter startup recovery", () => {
 		await adapter.onReady();
 
 		expect(subscribe).toHaveBeenCalledWith("Devices.*.floors.*.load");
+		expect(subscribe).toHaveBeenCalledWith("Devices.*.mapBackups.manual.*");
+		expect(subscribe).toHaveBeenCalledWith("Devices.*.mapBackups.history.*");
+		expect(subscribe).toHaveBeenCalledWith("Devices.*.mapBackups.cloud.*");
 	});
 
 	it("backs off across repeated failures and resumes without duplicate subscriptions", async () => {

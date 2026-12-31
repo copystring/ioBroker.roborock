@@ -53,8 +53,8 @@ export class B01ConsumableService {
 	}
 
 	protected async processConsumables(resultObj: Record<string, unknown>): Promise<void> {
-		await this.stateWriter.ensureFolder("consumables");
-		await this.stateWriter.ensureFolder("resetConsumables");
+		await this.stateWriter.setFolderNotExistsAsync("consumables");
+		await this.stateWriter.setFolderNotExistsAsync("resetConsumables");
 
 		for (const key in resultObj) {
 			if (!key.endsWith("_work_time") && !key.endsWith("_work_times") && !key.endsWith("_dirty_time")) {

@@ -15,7 +15,7 @@ const mockAdapter = {
 
 const mockDeps = {
 	adapter: mockAdapter,
-	ensureFolder: vi.fn(),
+	setFolderNotExistsAsync: vi.fn(),
 	ensureState: vi.fn(),
 	log: {
 		warn: vi.fn(),
@@ -66,7 +66,7 @@ describe("B01ConsumableService", () => {
 		await service.updateConsumables();
 
 		// Expect folder creation
-		expect(mockDeps.ensureFolder).toHaveBeenCalledWith(`Devices.${duid}.consumables`);
+		expect(mockDeps.setFolderNotExistsAsync).toHaveBeenCalledWith(`Devices.${duid}.consumables`);
 
 		// Expect State Calculation (Remaining Hours)
 		expect(mockAdapter.setStateChanged).toHaveBeenCalledWith(`Devices.${duid}.consumables.main_brush_work_time`, { val: 150, ack: true });
@@ -85,7 +85,7 @@ describe("B01ConsumableService", () => {
 		await service.updateConsumables(data);
 
 		// Expect folder creation
-		expect(mockDeps.ensureFolder).toHaveBeenCalledWith(`Devices.${duid}.consumables`);
+		expect(mockDeps.setFolderNotExistsAsync).toHaveBeenCalledWith(`Devices.${duid}.consumables`);
 
 		// Expect State Calculation (Remaining Hours)
 		expect(mockDeps.ensureState).toHaveBeenCalledWith(`Devices.${duid}.consumables.main_brush_work_time`, expect.objectContaining({ unit: "h" }));

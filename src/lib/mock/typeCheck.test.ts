@@ -33,7 +33,7 @@ describe("Adapter Type Verification", () => {
 				// So we only ensure object existence here.
 				await mockAdapter.setObjectNotExistsAsync(id, { type: "state", common });
 			},
-			ensureFolder: async (id: string) => {
+			setFolderNotExistsAsync: async (id: string) => {
 				await mockAdapter.setObjectNotExistsAsync(id, { type: "folder", common: { name: id } });
 			},
 			config: { staticFeatures: [] },

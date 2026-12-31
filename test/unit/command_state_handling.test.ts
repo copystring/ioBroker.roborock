@@ -25,7 +25,7 @@ describe("command state handling", () => {
 				config: { sceneExecutionMode: "local" },
 				deviceFeatureHandlers: new Map([["duid1", handler]]),
 				ensuredSceneQueueStates: new Set<string>(),
-				ensureFolder: vi.fn().mockResolvedValue(undefined),
+				setFolderNotExistsAsync: vi.fn().mockResolvedValue(undefined),
 				ensureState: vi.fn().mockResolvedValue(undefined),
 				getStateAsync,
 				http_api: {
@@ -54,6 +54,41 @@ describe("command state handling", () => {
 			await new Promise((resolve) => setTimeout(resolve, 0));
 		}
 	}
+
+	it.each(["manual.manual_bak_map", "history.recover_map", "cloud.app_recover_server_backup_file"])("routes only the exact registered backup path %s", async path => {
+		const { Roborock } = await import("../../src/main");
+		const [group, method] = path.split(".");
+		const handler = {
+			hasCommandFolder: (folder: string) => folder === `mapBackups.${group}`,
+			getCommandSpec: () => ({ type: "boolean", role: "button" })
+		};
+		const command = vi.fn();
+		const adapter = Object.assign(Object.create(Roborock.prototype), {
+			deviceFeatureHandlers: new Map([["test", handler]]), requestsHandler: { command },
+			rLog: vi.fn(), catchError: vi.fn(), setResetTimeout: vi.fn()
+		});
+		const id = `roborock.0.Devices.test.mapBackups.${path}`;
+		await adapter.onStateChange(id, { val: true, ack: true });
+		await adapter.onStateChange(`${id}.extra`, { val: true, ack: false });
+		await adapter.onStateChange(id, { val: true, ack: false });
+		expect(command).toHaveBeenCalledExactlyOnceWith(handler, "test", method);
+		expect(adapter.setResetTimeout).toHaveBeenCalledWith(id);
+	});
+
+	it("never forwards the local history selection to the transport", async () => {
+		const { Roborock } = await import("../../src/main");
+		const selectMapHistory = vi.fn();
+		const command = vi.fn();
+		const adapter = Object.assign(Object.create(Roborock.prototype), {
+			deviceFeatureHandlers: new Map([["test", { selectMapHistory }]]),
+			requestsHandler: { command }, rLog: vi.fn(), catchError: vi.fn()
+		});
+		const id = "roborock.0.Devices.test.mapBackups.history.selectedId";
+		await adapter.onStateChange(id, { val: 3, ack: false });
+		await adapter.onStateChange(id, { val: 3, ack: true });
+		expect(selectMapHistory).toHaveBeenCalledExactlyOnceWith(3);
+		expect(command).not.toHaveBeenCalled();
+	});
 
 	it("ignores stale command states that are no longer registered", async () => {
 		const { Roborock } = await import("../../src/main");

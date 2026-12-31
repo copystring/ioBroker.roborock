@@ -4,8 +4,15 @@ import { z } from "zod";
 import type { Roborock } from "../../main";
 import { DeviceStateWriter } from "./deviceStateWriter";
 import { Feature } from "./features.enum";
+import type { FramePosition, FrameVerdict } from "../frameOrder";
 
 // --- Types & Interfaces ---
+
+/**
+ * Returned by getCommandParams() when the command must not be sent at all
+ * (e.g. resolve_error while no error is pending).
+ */
+export const SKIP_COMMAND: unique symbol = Symbol("SKIP_COMMAND");
 
 /**
  * Command object properties.
@@ -41,11 +48,14 @@ export type FeatureClassConstructor = new (_dependencies: FeatureDependencies, _
  * Dependencies injected into feature classes.
  */
 export interface FeatureDependencies {
+	/** Device metadata, independent of the negotiated LAN protocol. */
+	readonly advertisedPv?: string;
 	adapter: Roborock;
 	config: Roborock["config"];
 	http_api: Roborock["http_api"];
 	ensureState: Roborock["ensureState"];
-	ensureFolder: Roborock["ensureFolder"];
+	setFolderNotExistsAsync: Roborock["setFolderNotExistsAsync"];
+	setFolderNameAsync: Roborock["setFolderNameAsync"];
 	log: Roborock["log"];
 	// Add other dependencies if needed
 }
@@ -114,7 +124,7 @@ export abstract class BaseDeviceFeatures {
 	};
 
 	// --- Metadata Key for Feature Registry ---
-	// Unique symbol for registry on prototype
+	// Standard decorators initialize each instance.
 	public static readonly FEATURE_METADATA_KEY = Symbol.for("roborock.featureRegistry");
 
 	/**
@@ -122,16 +132,26 @@ export abstract class BaseDeviceFeatures {
 	 * @param feature The Feature enum key.
 	 */
 	public static DeviceFeature(feature: Feature) {
-		return function (target: any, propertyKey: string) {
-			// 'target' is the prototype
-			let registry: Map<Feature, string> = target[BaseDeviceFeatures.FEATURE_METADATA_KEY];
-			if (!registry) {
-				registry = new Map();
-				// Store on prototype
-				target[BaseDeviceFeatures.FEATURE_METADATA_KEY] = registry;
+		return function (_method: object, key: ClassMethodDecoratorContext<object>) {
+			// Standard decorators receive the method itself, not its owning prototype.
+			const name = key.name;
+			if (typeof name !== "string" || key.private || key.static) {
+				throw new TypeError("Device features require named, non-private instance methods");
 			}
-			registry.set(feature, propertyKey);
+			key.addInitializer(function () {
+				BaseDeviceFeatures.registerFeature(this, feature, name);
+			});
 		};
+	}
+
+	private static registerFeature(target: object, feature: Feature, name: string): void {
+		const key = BaseDeviceFeatures.FEATURE_METADATA_KEY;
+		const owner = target as Record<symbol, Map<Feature, string>>;
+		// Extend inherited registrations without changing another handler's registry.
+		if (!Object.hasOwn(owner, key)) {
+			owner[key] = new Map(owner[key]);
+		}
+		owner[key].set(feature, name);
 	}
 
 	// --- Feature Registry (Instance Based via Metadata) ---
@@ -340,7 +360,7 @@ export abstract class BaseDeviceFeatures {
 		for (const [folderName, groupCommands] of Object.entries(commandGroups)) {
 			const folderPath = `Devices.${this.duid}.${folderName}`;
 			try {
-				await this.deps.ensureFolder(folderPath);
+				await this.deps.setFolderNotExistsAsync(folderPath);
 			} catch (e: unknown) {
 				this.deps.adapter.rLog("System", this.duid, "Error", undefined, undefined, `Failed to ensure commands folder ${folderPath}: ${this.deps.adapter.errorMessage(e)}`, "error");
 				return;
@@ -576,6 +596,22 @@ export abstract class BaseDeviceFeatures {
 		return false;
 	}
 
+	public receiveStatusReport?(raw: unknown, frame: FramePosition): Promise<void>;
+
+	/** Decides about a state that the device pushed. Only a "newer" one may be written. */
+
+	public acceptPushedState(_frame: FramePosition): FrameVerdict {
+		return "unclear";
+	}
+
+	/** Whether a status response is needed to tell a late push from a restarted frame counter. */
+	public needsStatusCheck(): boolean {
+		return false;
+	}
+
+	/** Writes a state accepted by acceptPushedState. */
+	public async writeState(_state: unknown): Promise<void> {}
+
 	/** Device status received independently of correlated RPC responses. */
 	public async onDeviceStatus(_status: Record<string, unknown>): Promise<void> {}
 
@@ -584,6 +620,7 @@ export abstract class BaseDeviceFeatures {
 	 * Override this to implement logic like 'app_segment_clean' gathering segments from states.
 	 * @param method Command method name.
 	 * @param params Existing parameters passed from caller.
+	 * @returns Params, `{ method, params }`, or SKIP_COMMAND to send nothing.
 	 */
 	public async getCommandParams(method: string, params?: unknown, id?: string): Promise<unknown> {
 		void method;
@@ -629,7 +666,7 @@ export abstract class BaseDeviceFeatures {
 					resultObj = await mapper(resultObj);
 				}
 
-				await this.deps.ensureFolder(`Devices.${this.duid}.${folder}`);
+				await this.deps.setFolderNotExistsAsync(`Devices.${this.duid}.${folder}`);
 
 				for (const key in resultObj) {
 					await this.processResultKey(folder, key, resultObj[key]);

@@ -50,7 +50,7 @@ describe("original Zeo One display metadata", () => {
 		const adapter = {
 			language: "de",
 			http_api: { getRobotModel: vi.fn().mockReturnValue("roborock.wm.a102") },
-			ensureFolder: vi.fn().mockResolvedValue(undefined),
+			setFolderNotExistsAsync: vi.fn().mockResolvedValue(undefined),
 			ensureState: vi.fn(async (id: string, common: Partial<ioBroker.StateCommon>) => {
 				objects.set(id, common);
 			}),

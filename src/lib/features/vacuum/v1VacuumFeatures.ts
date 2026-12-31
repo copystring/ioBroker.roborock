@@ -1,11 +1,15 @@
 import { withStatusRefreshDeadline } from "../statusRefreshDeadline";
 import { normalizeStatusResponse } from "../statusResponse";
+import { FrameOrder, isAfter, type FrameMark, type FramePosition, type FrameVerdict, type RequestObserver } from "../../frameOrder";
+import { isClassicV1, V1StatusSync } from "../../v1StatusSync";
 import PQueue from "p-queue";
-import { BaseDeviceFeatures, DeviceModelConfig, FeatureDependencies } from "../baseDeviceFeatures";
+import { BaseDeviceFeatures, DeviceModelConfig, FeatureDependencies, SKIP_COMMAND } from "../baseDeviceFeatures";
 import { Feature } from "../features.enum";
 import { StationService } from "./services/StationService";
 import { V1ConsumableService } from "./services/V1ConsumableService";
-import { V1MapService } from "./services/V1MapService";
+import { cloudMethods, V1CloudMapBackups } from "./services/V1CloudMapBackups";
+import { backupMode, V1MapHistory } from "./services/V1MapBackups";
+import { unwrapMapResponse, V1MapService } from "./services/V1MapService";
 import { getLocalizedErrorStates } from "./adapterErrorMapping";
 import { VACUUM_CONSTANTS } from "./vacuumConstants";
 
@@ -17,6 +21,7 @@ export const BASE_MOP = { 300: "Standard", 301: "Deep", 303: "Deep+" };
 
 // --- Profile Interface ---
 export interface VacuumProfile {
+	usesDryerStatusRpc?: boolean;
 	mappings: {
 		fan_power: Record<number, string>;
 		mop_mode?: Record<number, string>;
@@ -38,6 +43,54 @@ export const DEFAULT_PROFILE: VacuumProfile = {
 	},
 };
 
+/** One get_status request: when it was sent and which frame answered it. */
+class StatusSample implements RequestObserver {
+	private stateMark?: FrameMark;
+	private statusMark?: FrameMark;
+	private frame?: FramePosition;
+	private checks: readonly FramePosition[] = [];
+
+	constructor(private readonly stateOrder: FrameOrder, private readonly statusOrder: FrameOrder) {}
+
+	public onSend(): void {
+		this.stateMark = this.stateOrder.mark();
+		this.statusMark = this.statusOrder.mark();
+		this.checks = this.stateOrder.openChecks();
+	}
+
+	public onResponse(frame: FramePosition): void {
+		this.frame = frame;
+		// Of the pushes that came in the meantime it only explains those the device sent before it.
+		const explained = this.stateOrder.openChecks().filter(push => isAfter(frame.seq, push.seq));
+		this.checks = [...this.checks, ...explained];
+	}
+
+	public startsNewStatusEpoch(): boolean {
+		return !!this.frame && !!this.statusMark && this.statusMark.epoch === this.statusOrder.mark()?.epoch &&
+			!isAfter(this.frame.seq, this.statusMark.seq);
+	}
+
+	public acceptState(): boolean {
+		if (!this.frame) return true;
+		const current = this.stateOrder.mark();
+		if (this.stateMark && current && this.stateMark.epoch !== current.epoch) {
+			// The reply may have been produced on either side of the reboot.
+			if (isAfter(this.frame.seq, current.seq)) this.stateOrder.addCheck(this.frame);
+			return false;
+		}
+		return this.stateOrder.accept(this.frame, this.stateMark) === "newer";
+	}
+
+	public acceptStatus(): boolean {
+		return !this.frame || this.statusOrder.accept(this.frame, this.statusMark) === "newer";
+	}
+
+	/** Also closes the checks after a failed request, otherwise it would be repeated every second. The next regular poll makes up for it. */
+	public finish(): void {
+		this.stateOrder.closeChecks(this.checks);
+	}
+}
+
 export class V1VacuumFeatures extends BaseDeviceFeatures {
 	private static readonly autoEmptyDockStartCommand = "app_start_collect_dust";
 
@@ -48,9 +101,25 @@ export class V1VacuumFeatures extends BaseDeviceFeatures {
 	protected detectionComplete = false;
 
 	protected mapService: V1MapService;
+	private backupDetection: "waitingForStorage" | "started" | undefined;
+	private backupFailures = 0;
+	private retryBackupAfter = 0;
+	private cloudBackups?: V1CloudMapBackups;
+	private mapHistory?: V1MapHistory;
+
+	public readonly statusSync?: V1StatusSync;
+	private readonly stateOrder = new FrameOrder();
+	private readonly statusOrder = new FrameOrder();
+	private stateWrites: Promise<void> = Promise.resolve();
+	private statusWrites: Promise<void> = Promise.resolve();
+	private backupWrites: Promise<void> = Promise.resolve();
 
 	constructor(dependencies: FeatureDependencies, duid: string, robotModel: string, config: DeviceModelConfig = { staticFeatures: [] }, profile: VacuumProfile = DEFAULT_PROFILE) {
 		super(dependencies, duid, robotModel, config);
+		if (isClassicV1(dependencies.advertisedPv)) {
+			this.statusSync = new V1StatusSync((method, params, signal) =>
+				dependencies.adapter.requestsHandler.sendRequest(duid, method, params, { signal, retries: 0 }));
+		}
 
 		// Deep clone profile to avoid mutating shared static objects
 		this.profile = structuredClone(profile);
@@ -188,6 +257,10 @@ export class V1VacuumFeatures extends BaseDeviceFeatures {
 			changed = true;
 		}
 
+		if ("dock_error_status" in statusData && await this.applyFeature(Feature.ResolveDockError)) {
+			changed = true;
+		}
+
 		// Consumables detection (usually static, but can check for keys)
 		if (await this.applyFeature(Feature.Consumables)) changed = true;
 
@@ -269,7 +342,87 @@ export class V1VacuumFeatures extends BaseDeviceFeatures {
 		await this.mapService.updateRoomMapping();
 	}
 
+	private async detectMapBackup(labStatus: unknown): Promise<void> {
+		if (Date.now() < this.retryBackupAfter) return;
+		if (this.backupDetection === "started" || (this.protocolVersion !== "1.0" && this.protocolVersion !== "L01")) return;
+		const waiting = this.backupDetection === "waitingForStorage";
+		const saving = labStatus === 1 || labStatus === 3;
+		if (waiting && !saving) return;
+		this.backupDetection = "started";
+		try {
+			let mode: ReturnType<typeof backupMode> = "history";
+			if (!waiting) {
+				const result = unwrapMapResponse(await this.deps.adapter.requestsHandler.sendRequest(this.duid, "app_get_init_status", [], { retries: 0 }));
+				mode = backupMode(Array.isArray(result) ? result[0] : undefined);
+			}
+			if (!mode || (mode === "cloud" && !this.deps.http_api.isDeviceOwner(this.duid))) return;
+			if (mode === "history" && !saving) {
+				this.backupDetection = "waitingForStorage";
+				return;
+			}
+			const group = `mapBackups.${mode}`;
+			const folder = `Devices.${this.duid}.${group}`;
+			await this.deps.setFolderNotExistsAsync(`Devices.${this.duid}.mapBackups`);
+			await this.deps.setFolderNotExistsAsync(folder);
+			const methods = mode === "cloud" ? cloudMethods : mode === "manual" ? ["manual_bak_map", "recover_multi_map"] : ["get_recover_maps", "recover_map"];
+			for (const method of methods) {
+				const spec = { type: "boolean", role: "button", def: false, name: this.deps.adapter.translations[method] || method };
+				this.addCommand(method, spec, group);
+				await this.processCommand(folder, method, spec);
+			}
+			if (mode === "cloud") {
+				this.cloudBackups = new V1CloudMapBackups(this.deps, this.duid, this.mapService);
+			} else if (mode === "manual") {
+				await this.mapService.enableManualBackups();
+			} else {
+				this.mapHistory = new V1MapHistory(this.deps, this.duid);
+				await this.mapHistory.refresh();
+			}
+		} catch {
+			if (!this.mapHistory && !this.cloudBackups) {
+				this.backupDetection = undefined;
+				// Retry on the next regular poll, then back off for persistent failures.
+				if (++this.backupFailures > 1) this.retryBackupAfter = Date.now() + 60_000;
+			}
+			this.deps.adapter.rLog("MapManager", this.duid, "Debug", this.protocolVersion, undefined, "Map backup support could not be verified", "debug");
+		}
+	}
+
+	public async selectMapHistory(value: unknown): Promise<void> {
+		if (!this.mapHistory) throw new Error("Map history unsupported");
+		await this.mapHistory.select(value);
+	}
+
+	public override async executeDeviceCommand(method: string, params?: unknown): Promise<boolean> {
+		if (method === cloudMethods[0] || method === cloudMethods[1]) {
+			if (!this.cloudBackups || !this.getCommandSpec("mapBackups.cloud", method)) throw new Error(`${method} unsupported`);
+			await this.cloudBackups.run(method);
+			return true;
+		}
+		if (method === "get_recover_maps" || method === "recover_map") {
+			if (!this.mapHistory || !this.getCommandSpec("mapBackups.history", method)) throw new Error(`${method} unsupported`);
+			if (method === "get_recover_maps") await this.mapHistory.refresh();
+			else await this.mapHistory.restore(async () => {
+				await this.updateRoomMapping();
+				await this.updateMap();
+			});
+			return true;
+		}
+		if (method !== "manual_bak_map" && method !== "recover_multi_map") return super.executeDeviceCommand(method, params);
+		if (!this.getCommandSpec("mapBackups.manual", method)) throw new Error(`${method} unsupported`);
+		await this.mapService.runMapBackup(method);
+		return true;
+	}
+
 	public override async getCommandParams(method: string, params?: unknown, id?: string): Promise<unknown> {
+		if (this.profile.usesDryerStatusRpc && (method === "app_start_mop_drying" || method === "app_stop_mop_drying")) {
+			return { method: "app_set_dryer_status", params: { status: method === "app_start_mop_drying" ? 1 : 0 } };
+		}
+
+		if (method === "resolve_error") {
+			return this.getResolveErrorParams();
+		}
+
 		if (method === "reset_consumable" && id) {
 			const obj = await this.deps.adapter.getObjectAsync(id);
 			if (obj && obj.native && obj.native.resetParam) {
@@ -458,6 +611,41 @@ export class V1VacuumFeatures extends BaseDeviceFeatures {
 		return this.normalizeCleanRepeat(statusState?.val) ?? 1;
 	}
 
+	/**
+	 * Params for resolve_error, the request behind "Resolved" for dock errors in the Roborock app.
+	 * Dock errors stay latched on the device until resolved, even after the cause is fixed.
+	 * The code comes from a fresh get_status, never from cached states, so a stale or already
+	 * cleared error is not acknowledged. Robot errors are out of scope (no device evidence yet).
+	 * The robot rejects array params with -10007, so the code is always sent as an object.
+	 */
+	private async getResolveErrorParams(): Promise<{ error_code: number } | typeof SKIP_COMMAND> {
+		const before = this.statusOrder.mark();
+		let status: Record<string, unknown>;
+		try {
+			const result = await this.deps.adapter.requestsHandler.sendRequest(this.duid, "get_prop", ["get_status"]);
+			status = normalizeStatusResponse(result, "state");
+		} catch (e: unknown) {
+			this.deps.adapter.rLog("System", this.duid, "Warn", "1.0", undefined, `resolve_error: status request failed (${this.deps.adapter.errorMessage(e)}), nothing sent`, "warn");
+			return SKIP_COMMAND;
+		}
+
+		// A concurrent report or poll may have cleared the error. Don't advance the regular poll's frame order here.
+		const after = this.statusOrder.mark();
+		if (before?.epoch !== after?.epoch || before?.seq !== after?.seq || this.statusSync?.isStalePoll(status)) {
+			this.deps.adapter.rLog("System", this.duid, "Warn", "1.0", undefined, "resolve_error: status may be outdated, nothing sent", "warn");
+			return SKIP_COMMAND;
+		}
+
+		const dockErrorCode = status.dock_error_status;
+		if (typeof dockErrorCode !== "number" || !Number.isSafeInteger(dockErrorCode) || dockErrorCode <= 0) {
+			this.deps.adapter.rLog("System", this.duid, "Warn", "1.0", undefined, "resolve_error: no dock error pending, nothing sent", "warn");
+			return SKIP_COMMAND;
+		}
+
+		this.deps.adapter.rLog("System", this.duid, "Info", "1.0", undefined, `Resolving dock_error_status ${dockErrorCode}`, "info");
+		return { error_code: dockErrorCode };
+	}
+
 	public async updateCleanSummary(): Promise<void> {
 		try {
 			const result = await this.deps.adapter.requestsHandler.sendRequest(this.duid, "get_clean_summary", []);
@@ -537,7 +725,7 @@ export class V1VacuumFeatures extends BaseDeviceFeatures {
 		const rest = { ...summary };
 		delete rest.records;
 
-		await this.deps.ensureFolder(`Devices.${this.duid}.cleaningInfo`);
+		await this.deps.setFolderNotExistsAsync(`Devices.${this.duid}.cleaningInfo`);
 		for (const key in rest) {
 			await this.processResultKey("cleaningInfo", key, rest[key]);
 		}
@@ -678,7 +866,7 @@ export class V1VacuumFeatures extends BaseDeviceFeatures {
 					const mapResult = await this.mapService.getCleaningRecordMap(startTime);
 					if (mapResult) {
 						const mapFolder = `records.${index}.map`;
-						await this.deps.ensureFolder(`Devices.${this.duid}.cleaningInfo.${mapFolder}`);
+						await this.deps.setFolderNotExistsAsync(`Devices.${this.duid}.cleaningInfo.${mapFolder}`);
 
 						const saveMap = async (suffix: string, name: string, val: string, role = "text.png") => {
 							await this.deps.ensureState(`Devices.${this.duid}.cleaningInfo.${mapFolder}.${suffix}`, { name, type: "string", role });
@@ -796,9 +984,11 @@ export class V1VacuumFeatures extends BaseDeviceFeatures {
 	}
 
 	public override async updateStatus(signal?: AbortSignal): Promise<void> {
+		const sample = this.statusSync ? new StatusSample(this.stateOrder, this.statusOrder) : undefined;
 		try {
-			const result = signal
-				? await this.deps.adapter.requestsHandler.sendRequest(this.duid, "get_prop", ["get_status"], { signal, retries: 0 })
+			const options = { ...(signal && { signal, retries: 0 }), ...(sample && { observer: sample }) };
+			const result = Object.keys(options).length > 0
+				? await this.deps.adapter.requestsHandler.sendRequest(this.duid, "get_prop", ["get_status"], options)
 				: await this.deps.adapter.requestsHandler.sendRequest(this.duid, "get_prop", ["get_status"]);
 			signal?.throwIfAborted();
 			const statusData = normalizeStatusResponse(result, "state");
@@ -808,13 +998,20 @@ export class V1VacuumFeatures extends BaseDeviceFeatures {
 					await this.detectAndApplyRuntimeFeatures(statusData);
 				}
 				signal?.throwIfAborted();
-				await this.processStatus(statusData);
+				if (sample) {
+					await this.processOrderedStatus(statusData, sample, !signal);
+				} else {
+					await this.processStatus(statusData);
+					if (!signal) await this.updateBackupStatus(statusData);
+				}
 				const c = await this.deps.adapter.getStateAsync(`Devices.${this.duid}.cleaningInfo.clean_count`);
 				this.deps.adapter.rLog("System", this.duid, "Debug", "1.0", undefined, `status=${statusData.state ?? "?"}, clean_count=${c?.val ?? "?"}`, "debug");
 			}
 		} catch (e: any) {
 			this.deps.adapter.rLog("System", this.duid, "Warn", undefined, undefined, `Failed to update status: ${e.message}`, "warn");
 			throw e;
+		} finally {
+			sample?.finish();
 		}
 	}
 
@@ -822,7 +1019,7 @@ export class V1VacuumFeatures extends BaseDeviceFeatures {
 		try {
 			const timers = await this.deps.adapter.requestsHandler.sendRequest(this.duid, "get_timer", []);
 			if (Array.isArray(timers)) {
-				await this.deps.ensureFolder(`Devices.${this.duid}.schedules`);
+				await this.deps.setFolderNotExistsAsync(`Devices.${this.duid}.schedules`);
 				await Promise.all(timers.map(async (timer) => {
 					// timer structure: [id, enabled, [cron, [cmd, params], createTime]]
 					if (Array.isArray(timer) && timer.length >= 3) {
@@ -831,7 +1028,7 @@ export class V1VacuumFeatures extends BaseDeviceFeatures {
 						const segments = timer[2];
 						const cron = Array.isArray(segments) ? segments[0] : "";
 
-						await this.deps.ensureFolder(`Devices.${this.duid}.schedules.${id}`);
+						await this.deps.setFolderNotExistsAsync(`Devices.${this.duid}.schedules.${id}`);
 
 						await this.deps.ensureState(`Devices.${this.duid}.schedules.${id}.enabled`, { name: "Enabled", type: "boolean", role: "switch", write: true });
 						await this.deps.adapter.setStateChanged(`Devices.${this.duid}.schedules.${id}.enabled`, { val: enabled, ack: true });
@@ -846,6 +1043,82 @@ export class V1VacuumFeatures extends BaseDeviceFeatures {
 		}
 	}
 
+	public override async receiveStatusReport(raw: unknown, frame: FramePosition): Promise<void> {
+		if (!this.statusSync || !Number.isInteger(frame.seq)) return;
+		const last = this.statusOrder.mark();
+		if (last && !isAfter(frame.seq, last.seq)) return;
+		const update = this.statusSync.receive(raw);
+		if (!update) return;
+		this.statusOrder.accept(frame);
+		const { state, ...rest } = update;
+		const writes = [this.enqueueStatus(rest)];
+		if (state !== undefined && this.stateOrder.accept(frame) === "newer") writes.push(this.writeState(state));
+		await Promise.all(writes);
+	}
+
+	private enqueueStatus(fields: Record<string, unknown>): Promise<void> {
+		const write = this.statusWrites.then(() => this.processStatus(fields));
+		this.statusWrites = write.catch(() => {});
+		return write;
+	}
+
+	public override acceptPushedState(frame: FramePosition): FrameVerdict {
+		if (!this.statusSync || !Number.isInteger(frame.seq)) return "unclear";
+		const verdict = this.stateOrder.accept(frame);
+		if (verdict === "older") this.stateOrder.addCheck(frame);
+		return verdict;
+	}
+
+	public override needsStatusCheck(): boolean {
+		return this.stateOrder.openChecks().length > 0;
+	}
+
+	/** Writes one state after the other. setStateChanged reads before it writes, so parallel calls could leave the older value. */
+	public override writeState(state: unknown): Promise<void> {
+		const write = this.stateWrites.then(async () => {
+			const id = `Devices.${this.duid}.deviceStatus.state`;
+			await this.deps.ensureState(id, { type: "number", states: this.profile.mappings.state || VACUUM_CONSTANTS.stateCodes });
+			await this.deps.adapter.setStateChanged(id, { val: state as ioBroker.StateValue, ack: true });
+		});
+		this.stateWrites = write.catch(() => {});
+		return write;
+	}
+
+	private async updateBackupStatus(statusData: Record<string, unknown>): Promise<void> {
+		if (this.mapHistory && "lab_status" in statusData) {
+			await this.mapHistory.setStorage(statusData.lab_status === 1 || statusData.lab_status === 3);
+		} else if ("map_status" in statusData || "lab_status" in statusData) {
+			await this.detectMapBackup(statusData.lab_status);
+		}
+		if (this.cloudBackups) await this.cloudBackups.observe(statusData.back_up_migration);
+	}
+
+	/** Processes a get_status response, without the parts that are older than what is already known. */
+	private async processOrderedStatus(status: Record<string, unknown>, sample: StatusSample, updateBackups: boolean): Promise<void> {
+		const { state, ...rest } = status;
+		const writes: Promise<void>[] = [];
+
+		// Accepting and queueing must not be separated by an await, otherwise a newer push could get in between.
+		const newEpoch = sample.startsNewStatusEpoch();
+		if (!newEpoch && this.statusSync?.isStalePoll(status)) return;
+		const acceptState = sample.acceptState();
+		const acceptStatus = sample.acceptStatus();
+		if (newEpoch) this.statusSync?.reset(true);
+		if (acceptState) writes.push(this.writeState(state));
+		if (acceptStatus) {
+			this.statusSync?.observePoll(status);
+			const write = this.enqueueStatus(rest);
+			writes.push(write);
+			if (updateBackups) {
+				// Keep poll order without making status pushes wait for backup RPCs.
+				const backup = Promise.all([this.backupWrites, write]).then(() => this.updateBackupStatus(rest));
+				this.backupWrites = backup.catch(() => {});
+				writes.push(backup);
+			}
+		}
+		await Promise.all(writes);
+	}
+
 	public async processStatus(status: any): Promise<void> {
     	const validStatus = status || {};
 		const localizedErrorStates = getLocalizedErrorStates(this.deps.adapter.translationManager);
@@ -857,10 +1130,7 @@ export class V1VacuumFeatures extends BaseDeviceFeatures {
 
     	// Define property processing map
     	const processors: Record<string, (val: any) => Promise<void>> = {
-    		state: async (val) => {
-    			await this.deps.ensureState(`Devices.${this.duid}.deviceStatus.state`, { type: "number", states: this.profile.mappings.state || VACUUM_CONSTANTS.stateCodes });
-    			await this.deps.adapter.setStateChanged(`Devices.${this.duid}.deviceStatus.state`, { val, ack: true });
-    		},
+    		state: (val) => this.writeState(val),
     		error_code: async (val) => {
 				await this.deps.ensureState(`Devices.${this.duid}.deviceStatus.error_code`, { type: "number", states: this.profile.mappings.error_code || localizedErrorStates });
     			await this.deps.adapter.setStateChanged(`Devices.${this.duid}.deviceStatus.error_code`, { val, ack: true });
@@ -956,6 +1226,23 @@ export class V1VacuumFeatures extends BaseDeviceFeatures {
 			name: "Start Collect Dust",
 			def: false
 		});
+	}
+
+	/**
+	 * Detected at runtime from get_status, i.e. usually after the command objects were created,
+	 * so the button object is created here as well.
+	 */
+	@BaseDeviceFeatures.DeviceFeature(Feature.ResolveDockError)
+	public async initResolveDockError(): Promise<void> {
+		this.addCommand("resolve_error", {
+			type: "boolean",
+			role: "button",
+			name: "Resolve Dock Error",
+			def: false
+		});
+		if (this.commandsCreated) {
+			await this.processCommand(`Devices.${this.duid}.commands`, "resolve_error", this.commands["resolve_error"]);
+		}
 	}
 
 	@BaseDeviceFeatures.DeviceFeature(Feature.MopWash)

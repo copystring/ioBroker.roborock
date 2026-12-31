@@ -78,8 +78,8 @@ export class Q10CleanRecordService {
 	private async ensureQ10RecordMapStates(index: number, mapRes: { mapBase64: string; mapBase64Clean?: string; mapData?: unknown }): Promise<void> {
 		const folder = `cleaningInfo.records.${index}`;
 		const mapFolder = `${folder}.map`;
-		await this.stateWriter.ensureFolder(folder);
-		await this.stateWriter.ensureFolder(mapFolder);
+		await this.stateWriter.setFolderNotExistsAsync(folder);
+		await this.stateWriter.setFolderNotExistsAsync(mapFolder);
 		await this.deleteObjectIfExists(`${folder}.mapBase64`);
 		await this.deleteObjectIfExists(`${folder}.mapBase64Clean`);
 		await this.deleteObjectIfExists(`${folder}.mapData`);
@@ -379,8 +379,8 @@ export class Q10CleanRecordService {
 			this.q10RecordIndexById.clear();
 			this.q10RecordSelectTokenById.clear();
 
-			await this.stateWriter.ensureFolder("cleaningInfo");
-			await this.stateWriter.ensureFolder("cleaningInfo.records");
+			await this.stateWriter.setFolderNotExistsAsync("cleaningInfo");
+			await this.stateWriter.setFolderNotExistsAsync("cleaningInfo.records");
 			await this.stateWriter.ensureAndSetValueState(`cleaningInfo.record_count`, {
 				name: "Record Count",
 				type: "number"
@@ -391,7 +391,7 @@ export class Q10CleanRecordService {
 				const folder = `cleaningInfo.records.${index}`;
 				this.q10RecordIndexById.set(record.record_id, index);
 				this.q10RecordSelectTokenById.set(record.record_id, record.raw);
-				await this.stateWriter.ensureFolder(folder, record.begin);
+				await this.stateWriter.setFolderNameAsync(folder, record.begin);
 				for (const [key, value] of Object.entries(record)) {
 					await this.stateWriter.ensureAndSetValueState(`${folder}.${key}`, {
 						name: key,

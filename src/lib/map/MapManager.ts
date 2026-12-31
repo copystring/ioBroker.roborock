@@ -470,7 +470,7 @@ export class MapManager {
 		if (!res) return;
 
 		try {
-			await this.adapter.ensureFolder(`Devices.${duid}.map`);
+			await this.adapter.setFolderNotExistsAsync(`Devices.${duid}.map`);
 			const tasks: Promise<any>[] = [];
 
 			if (res.mapBase64) {

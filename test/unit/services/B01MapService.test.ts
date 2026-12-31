@@ -20,7 +20,8 @@ describe("B01MapService", () => {
             setTimeout: vi.fn(),
             getStateAsync: vi.fn(),
             ensureState: vi.fn(),
-            ensureFolder: vi.fn(),
+            setFolderNotExistsAsync: vi.fn(),
+            setFolderNameAsync: vi.fn(),
             setStateChanged: vi.fn(),
             log: { debug: vi.fn() },
             language: "en"
@@ -28,7 +29,8 @@ describe("B01MapService", () => {
 
         mockDeps = {
             adapter: mockAdapter,
-            ensureFolder: vi.fn(),
+            setFolderNotExistsAsync: vi.fn(),
+            setFolderNameAsync: vi.fn(),
             ensureState: vi.fn(),
         };
 
@@ -67,7 +69,7 @@ describe("B01MapService", () => {
                 {},
                 expect.objectContaining({ priority: -10 })
             );
-            expect(mockDeps.ensureFolder).toHaveBeenCalledWith(`Devices.${duid}.cleaningInfo.records`);
+            expect(mockDeps.setFolderNotExistsAsync).toHaveBeenCalledWith(`Devices.${duid}.cleaningInfo.records`);
         });
     });
 
@@ -82,8 +84,8 @@ describe("B01MapService", () => {
             await service.updateRoomMapping(rooms);
 
             expect(mockAdapter.requestsHandler.sendRequest).toHaveBeenCalledWith(duid, "service.get_map_list", {});
-            expect(mockDeps.ensureFolder).toHaveBeenCalledWith(`Devices.${duid}.floors.2`, "Floor 2");
-            expect(mockDeps.ensureFolder).toHaveBeenCalledWith(`Devices.${duid}.floors.2`); // fallback so folder exists before room states
+            expect(mockDeps.setFolderNameAsync).toHaveBeenCalledWith(`Devices.${duid}.floors.2`, "Floor 2");
+            expect(mockDeps.setFolderNotExistsAsync).toHaveBeenCalledWith(`Devices.${duid}.floors.2`); // fallback so folder exists before room states
             expect(mockDeps.ensureState).toHaveBeenCalledWith(`Devices.${duid}.floors.2.10`, expect.objectContaining({ name: "Kitchen" }));
             expect(mockDeps.ensureState).toHaveBeenCalledWith(`Devices.${duid}.floors.2.11`, expect.objectContaining({ name: "Living Room" }));
         });

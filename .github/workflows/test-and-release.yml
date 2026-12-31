@@ -39,6 +39,8 @@ jobs:
           lint: true
       - name: TypeScript check
         run: npm run typecheck
+      - name: Check dock buttons in the packed adapter
+        run: bash test/test-packed-dock.sh
 
   # Runs adapter tests on all supported node versions and OSes
   adapter-tests:

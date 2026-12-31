@@ -5,6 +5,7 @@ import * as dgram from "node:dgram";
 import { isIP, Socket, SocketConstructorOpts } from "node:net";
 import * as ping from "ping";
 import type { Roborock } from "../main";
+import type { FramePosition } from "./frameOrder";
 
 const UDP_DISCOVERY_PORT = 58866;
 const TCP_CONNECTION_PORT = 58867;
@@ -363,7 +364,7 @@ export class local_api {
 										}
 									}
 								} else if (data.protocol === 4) {
-									this.resolveLocalProtocol4Payload(duid, data.version, data.protocol, parsedPayload);
+									this.resolveLocalProtocol4Payload(duid, data.version, data.protocol, parsedPayload, data);
 								}
 							} else {
 								// Explicitly log unknown protocols as Error to identify missing handlers
@@ -643,7 +644,7 @@ export class local_api {
 		return false;
 	}
 
-	private resolveLocalProtocol4Payload(duid: string, version: string, protocol: number, parsedPayload: any): void {
+	private resolveLocalProtocol4Payload(duid: string, version: string, protocol: number, parsedPayload: any, frame?: FramePosition): void {
 		const dps = parsedPayload?.dps;
 		let content: any = null;
 
@@ -667,7 +668,7 @@ export class local_api {
 		if (!Number.isFinite(id)) return;
 
 		const result = Object.prototype.hasOwnProperty.call(content, "result") ? content.result : content.error;
-		this.adapter.requestsHandler.resolvePendingRequest(id, result, String(protocol), duid, "TCP");
+		this.adapter.requestsHandler.resolvePendingRequest(id, result, String(protocol), duid, "TCP", undefined, frame);
 	}
 
 	private normalizeNetworkInfo(result: unknown): Record<string, unknown> | null {
@@ -876,6 +877,11 @@ export class local_api {
 	private async ensureUdpDiscoveryStateObjects(): Promise<void> {
 		if (this.udpDiscoveryStateObjectsReady) return;
 		const prefix = local_api.UDP_DISCOVERY_STATE_PREFIX;
+		await this.adapter.setObjectNotExistsAsync(prefix, {
+			type: "channel",
+			common: { name: "UDP discovery" },
+			native: {},
+		});
 		await this.adapter.ensureState(`${prefix}.role`, { name: "UDP discovery role", type: "string", role: "text", read: true, write: false });
 		await this.adapter.ensureState(`${prefix}.instance`, { name: "UDP discovery instance lease", type: "string", role: "json", read: true, write: false });
 		await this.adapter.ensureState(`${prefix}.leader`, { name: "UDP discovery leader lease", type: "string", role: "json", read: true, write: false });

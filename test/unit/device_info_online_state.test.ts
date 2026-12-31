@@ -14,6 +14,7 @@ describe("deviceInfo.online", () => {
 		const writes: Array<{ id: string; val: unknown }> = [];
 		const ensured: Array<{ id: string; common: Record<string, unknown> }> = [];
 		const adapter = {
+			setFolderNotExistsAsync: vi.fn().mockResolvedValue(undefined),
 			ensureState: vi.fn(async (id: string, common: Record<string, unknown>) => {
 				ensured.push({ id, common });
 			}),

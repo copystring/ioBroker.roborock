@@ -60,7 +60,7 @@ describe("AppPlugin error mapping", () => {
 		const dependencies = {
 			adapter,
 			ensureState,
-			ensureFolder: vi.fn().mockResolvedValue(undefined),
+			setFolderNotExistsAsync: vi.fn().mockResolvedValue(undefined),
 			log: adapter.log,
 		} as unknown as FeatureDependencies;
 		const vacuum = new A62Features(dependencies, "a62-duid");
@@ -91,7 +91,7 @@ describe("AppPlugin error mapping", () => {
 		const dependencies = {
 			adapter,
 			ensureState,
-			ensureFolder: vi.fn().mockResolvedValue(undefined),
+			setFolderNotExistsAsync: vi.fn().mockResolvedValue(undefined),
 			log: adapter.log,
 		} as unknown as FeatureDependencies;
 		const vacuum = new A62Features(dependencies, "a62-duid");

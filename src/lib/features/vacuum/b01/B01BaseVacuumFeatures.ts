@@ -52,7 +52,7 @@ export class B01BaseVacuumFeatures extends BaseDeviceFeatures {
 	}
 
 	private async createConsumableResetStateObjects(): Promise<void> {
-		await this.deps.ensureFolder(`Devices.${this.duid}.resetConsumables`);
+		await this.deps.setFolderNotExistsAsync(`Devices.${this.duid}.resetConsumables`);
 
 		const resets: Record<string, string> = {
 			"reset_main_brush": "Reset Main Brush",
@@ -427,7 +427,7 @@ export class B01BaseVacuumFeatures extends BaseDeviceFeatures {
 		}
 
 		// Map B01 specific keys to standard ioBroker states for compatibility
-		await this.deps.ensureFolder(`Devices.${this.duid}.deviceStatus`);
+		await this.deps.setFolderNotExistsAsync(`Devices.${this.duid}.deviceStatus`);
 		for (const key in resultObj) {
 			await this.processStatusProperty(key, resultObj[key]);
 			for (const alias of B01BaseVacuumFeatures.STANDARD_STATUS_ALIASES[key] || []) {
@@ -1139,7 +1139,7 @@ export class B01BaseVacuumFeatures extends BaseDeviceFeatures {
 
 			if (!info) return;
 
-			await this.deps.ensureFolder(`Devices.${this.duid}.networkInfo`);
+			await this.deps.setFolderNotExistsAsync(`Devices.${this.duid}.networkInfo`);
 			for (const key in info) {
 				const rawType = typeof info[key];
 				const type = (rawType === "object" ? "mixed" : rawType) as ioBroker.CommonType;

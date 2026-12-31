@@ -166,7 +166,7 @@
     "messagebox": true,
     "dependencies": [
       {
-        "js-controller": ">=6.0.11"
+        "js-controller": ">=8.0.2"
       }
     ],
     "globalDependencies": [

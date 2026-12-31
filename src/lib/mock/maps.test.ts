@@ -39,7 +39,7 @@ describe("Map Processing", () => {
 			ensureState: async (id: string, common: any) => {
 				await mockAdapter.setObjectNotExistsAsync(id, { type: "state", common });
 			},
-			ensureFolder: async (id: string) => {
+			setFolderNotExistsAsync: async (id: string) => {
 				await mockAdapter.setObjectNotExistsAsync(id, { type: "folder", common: { name: id } });
 			},
 			getStatesAsync: async () => ({}), // Return empty to avoid crash in copyRecordStates
@@ -86,7 +86,7 @@ describe("Map Processing", () => {
 
 		// Attach helpers that MapManager expects on the adapter
 		(mockAdapter as any).ensureState = depsMock.ensureState;
-		(mockAdapter as any).ensureFolder = depsMock.ensureFolder;
+		(mockAdapter as any).setFolderNotExistsAsync = depsMock.setFolderNotExistsAsync;
 		(mockAdapter as any).setStateChangedAsync = mockAdapter.setStateAsync;
 
 		// Mock MapManager on adapter (used by V1MapService)
