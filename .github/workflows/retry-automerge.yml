@@ -1,0 +1,69 @@
+name: Retry Dependabot auto-merge
+
+on:
+  workflow_run:
+    workflows: ["Test and Release"]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  retry:
+    if: >-
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.run_attempt > 1 &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      github.event.workflow_run.actor.login == 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    concurrency: retry-automerge-${{ github.event.workflow_run.head_sha }}
+    permissions:
+      actions: write
+      pull-requests: read
+    steps:
+      # workflow_run is privileged: never check out PR code or consume artifacts.
+      - uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
+        with:
+          script: |
+            const ci = context.payload.workflow_run;
+            const repo = context.repo;
+            const source = `${repo.owner}/${repo.repo}`;
+            const bot = 'dependabot[bot]';
+            const number = ci.pull_requests?.[0]?.number;
+            if (!Number.isSafeInteger(number) || ci.run_attempt <= 1 || ci.conclusion !== 'success' ||
+                ci.path !== '.github/workflows/test-and-release.yml') return;
+
+            const matchesPR = run => run.event === 'pull_request' && run.actor?.login === bot &&
+              run.head_repository?.full_name === source && run.head_sha === ci.head_sha &&
+              run.head_branch === ci.head_branch && run.pull_requests?.length === 1 &&
+              run.pull_requests[0].number === number && run.status === 'completed';
+            if (!matchesPR(ci)) return;
+
+            const { actions, pulls } = github.rest;
+            // A reopened PR can have multiple runs for the same SHA. Never guess.
+            async function uniqueRun(workflow_id) {
+              const { data } = await actions.listWorkflowRuns({
+                ...repo, workflow_id, event: 'pull_request', head_sha: ci.head_sha
+              });
+              const run = data.workflow_runs[0];
+              if (data.total_count === 1 && run && matchesPR(run) &&
+                  run.path === `.github/workflows/${workflow_id}`) return run;
+            }
+            const latest = await uniqueRun('test-and-release.yml');
+            if (!latest || latest.id !== ci.id || latest.run_attempt !== ci.run_attempt ||
+                latest.conclusion !== 'success') return;
+
+            // Allow one recovery only, even if the notification is delivered twice.
+            const run = await uniqueRun('automerge-dependabot.yml');
+            if (!run || run.run_attempt !== 1 || run.conclusion !== 'failure') return;
+
+            // Reruns replay the original payload, so respect opt-outs added since then.
+            const { data: pr } = await pulls.get({ ...repo, pull_number: number });
+            if (pr.state !== 'open' || pr.draft || pr.user?.login !== bot || pr.base.ref !== 'main' ||
+                pr.head.repo?.full_name !== source || pr.head.sha !== ci.head_sha || pr.head.ref !== ci.head_branch ||
+                /<!--\s*automerge\s*:\s*no\s*-->|do\s+not\s+automerge/i.test(pr.body ?? '')) return;
+
+            // Only the original pull_request workflow evaluates policy and merges.
+            await github.request('POST /repos/{owner}/{repo}/actions/runs/{run_id}/rerun-failed-jobs', {
+              ...repo, run_id: run.id
+            });
