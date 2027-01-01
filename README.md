@@ -180,6 +180,6 @@ Older changelog entries are available in [CHANGELOG_OLD.md](CHANGELOG_OLD.md).
 
 MIT License
 
-Copyright (c) 2026 copystring <copystring@gmail.com>
+Copyright (c) 2026-2027 copystring <copystring@gmail.com>
 
 See [LICENSE](LICENSE) for the full license text.
