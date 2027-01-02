@@ -592,10 +592,14 @@ export abstract class BaseDeviceFeatures {
 	}
 
 	public async onCommandResult(requestedMethod: string, finalMethod: string, response: unknown, params?: unknown): Promise<void> {
-		void requestedMethod;
 		void finalMethod;
-		void response;
 		void params;
+		if (requestedMethod !== "reset_consumable") return;
+
+		const result = response && typeof response === "object" && "data" in response ? response.data : response;
+		if (!Array.isArray(result) || result.length !== 1 || result[0] !== "ok") return;
+
+		await this.updateConsumables().catch((error: unknown) => this.deps.adapter.catchError(error, "updateConsumables", this.duid));
 	}
 
 	// --- Data Update Methods (Unified Data Handling) ---

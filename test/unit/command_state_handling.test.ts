@@ -55,6 +55,79 @@ describe("command state handling", () => {
 		}
 	}
 
+	function deferred<T>() {
+		let resolve!: (value: T) => void;
+		let reject!: (reason?: unknown) => void;
+		const promise = new Promise<T>((resolvePromise, rejectPromise) => {
+			resolve = resolvePromise;
+			reject = rejectPromise;
+		});
+		return { promise, resolve, reject };
+	}
+
+	async function createResetCommandContext(options: {
+		sendRequest?: ReturnType<typeof vi.fn>;
+		requestManager?: { add: ReturnType<typeof vi.fn>; cancel: ReturnType<typeof vi.fn> };
+		handlerPrototype?: object;
+		getCommandParams?: ReturnType<typeof vi.fn>;
+		updateConsumables?: ReturnType<typeof vi.fn>;
+	} = {}) {
+		const { Roborock } = await import("../../src/main");
+		const { requestsHandler } = await import("../../src/lib/requestsHandler");
+		const { V1VacuumFeatures } = await import("../../src/lib/features/vacuum/v1VacuumFeatures");
+		const commandResultHandled = deferred<void>();
+		const requestErrorHandled = deferred<void>();
+		const catchError = vi.fn(() => requestErrorHandled.resolve());
+		const requestAdapter = {
+			getB01Variant: vi.fn().mockResolvedValue(undefined),
+			getDeviceProtocolVersion: vi.fn().mockResolvedValue("1.0"),
+			setTimeout: vi.fn((callback: () => void) => {
+				callback();
+				return 1;
+			}),
+			pendingRequests: new Map<number, unknown>(),
+			errorMessage: (error: unknown) => error instanceof Error ? error.message : String(error),
+			catchError,
+			rLog: vi.fn()
+		};
+		const requestManager = options.requestManager ?? { add: vi.fn(), cancel: vi.fn() };
+		const requests = Object.assign(Object.create(requestsHandler.prototype), {
+			adapter: requestAdapter,
+			globalManager: requestManager,
+			mapManager: requestManager,
+			b01MapManager: requestManager
+		});
+		if (options.sendRequest) requests.sendRequest = options.sendRequest;
+
+		const adapter = Object.assign(Object.create(Roborock.prototype), {
+			deviceFeatureHandlers: new Map(),
+			requestsHandler: requests,
+			setResetTimeout: vi.fn(),
+			catchError,
+			rLog: vi.fn()
+		});
+		const updateConsumables = options.updateConsumables ?? vi.fn().mockResolvedValue(undefined);
+		const handler = Object.assign(Object.create(options.handlerPrototype ?? V1VacuumFeatures.prototype), {
+			duid: "duid1",
+			protocolVersion: "1.0",
+			executeDeviceCommand: vi.fn().mockResolvedValue(false),
+			getCommandParams: options.getCommandParams ?? vi.fn().mockResolvedValue(["sensor_dirty_time"]),
+			updateConsumables,
+			deps: { adapter }
+		});
+		const onCommandResult = handler.onCommandResult.bind(handler);
+		handler.onCommandResult = async (requestedMethod: string, finalMethod: string, response: unknown, params?: unknown) => {
+			try {
+				await onCommandResult(requestedMethod, finalMethod, response, params);
+			} finally {
+				commandResultHandled.resolve();
+			}
+		};
+		adapter.deviceFeatureHandlers.set("duid1", handler);
+
+		return { adapter, handler, requests, requestManager, updateConsumables, commandResultHandled, requestErrorHandled, catchError };
+	}
+
 	it("ignores stale command states that are no longer registered", async () => {
 		const { Roborock } = await import("../../src/main");
 		const commandSpy = vi.fn().mockResolvedValue(undefined);
@@ -80,58 +153,153 @@ describe("command state handling", () => {
 		expect(adapter.catchError).not.toHaveBeenCalled();
 	}, 10000);
 
-	it("refreshes consumables after resetting a consumable and resets the button", async () => {
-		const { Roborock } = await import("../../src/main");
-		const commandSpy = vi.fn().mockResolvedValue(undefined);
-		const updateConsumablesSpy = vi.fn().mockResolvedValue(undefined);
-		const setResetTimeoutSpy = vi.fn();
-		const handler = {
-			protocolVersion: "1.0",
-			updateConsumables: updateConsumablesSpy
-		};
-		const adapter = Object.assign(Object.create(Roborock.prototype), {
-			deviceFeatureHandlers: new Map([["duid1", handler]]),
-			requestsHandler: { command: commandSpy },
-			setResetTimeout: setResetTimeoutSpy,
-			rLog: vi.fn(),
-			catchError: vi.fn()
+	it("waits for a successful reset response and resets the button before the refresh finishes", async () => {
+		const commandResponse = deferred<unknown>();
+		const refreshResponse = deferred<void>();
+		const refreshStarted = deferred<void>();
+		const commandDispatched = deferred<void>();
+		const updateConsumables = vi.fn(() => {
+			refreshStarted.resolve();
+			return refreshResponse.promise;
 		});
-
+		const context = await createResetCommandContext({
+			sendRequest: vi.fn(() => {
+				commandDispatched.resolve();
+				return commandResponse.promise;
+			}),
+			updateConsumables
+		});
 		const stateId = "roborock.0.Devices.duid1.resetConsumables.reset_sensor";
-		await adapter.onStateChange(stateId, { val: true, ack: false });
+		const action = context.adapter.onStateChange(stateId, { val: true, ack: false });
 
-		expect(commandSpy).toHaveBeenCalledWith(handler, "duid1", "reset_consumable", "reset_sensor", stateId);
-		expect(updateConsumablesSpy).toHaveBeenCalledTimes(1);
-		expect(setResetTimeoutSpy).toHaveBeenCalledWith(stateId);
-		expect(adapter.catchError).not.toHaveBeenCalled();
+		try {
+			await commandDispatched.promise;
+			await vi.waitFor(() => expect(context.adapter.setResetTimeout).toHaveBeenCalledWith(stateId));
+			expect(context.updateConsumables).not.toHaveBeenCalled();
+
+			commandResponse.resolve(["ok"]);
+			await refreshStarted.promise;
+			expect(context.updateConsumables).toHaveBeenCalledTimes(1);
+			expect(context.adapter.setResetTimeout).toHaveBeenCalledTimes(1);
+			refreshResponse.resolve();
+			await context.commandResultHandled.promise;
+			await action;
+		} finally {
+			commandResponse.resolve(["ok"]);
+			refreshResponse.resolve();
+			await action;
+		}
 	});
 
-	it("still resets the consumable button if updateConsumables fails", async () => {
-		const { Roborock } = await import("../../src/main");
-		const refreshError = new Error("timeout");
-		const commandSpy = vi.fn().mockResolvedValue(undefined);
-		const updateConsumablesSpy = vi.fn().mockRejectedValue(refreshError);
-		const setResetTimeoutSpy = vi.fn();
-		const catchErrorSpy = vi.fn();
-		const handler = {
-			protocolVersion: "1.0",
-			updateConsumables: updateConsumablesSpy
-		};
-		const adapter = Object.assign(Object.create(Roborock.prototype), {
-			deviceFeatureHandlers: new Map([["duid1", handler]]),
-			requestsHandler: { command: commandSpy },
-			setResetTimeout: setResetTimeoutSpy,
-			rLog: vi.fn(),
-			catchError: catchErrorSpy
+	it("refreshes B01 consumables after the mapped reset request is confirmed", async () => {
+		const { B01BaseVacuumFeatures } = await import("../../src/lib/features/vacuum/b01/B01BaseVacuumFeatures");
+		const commandResponse = deferred<unknown>();
+		const sendRequest = vi.fn(() => commandResponse.promise);
+		const context = await createResetCommandContext({
+			sendRequest,
+			handlerPrototype: B01BaseVacuumFeatures.prototype,
+			getCommandParams: vi.fn().mockResolvedValue({
+				method: "service.reset_consumable",
+				params: { consumable: 4 }
+			})
 		});
-
 		const stateId = "roborock.0.Devices.duid1.resetConsumables.reset_sensor";
-		await adapter.onStateChange(stateId, { val: true, ack: false });
 
-		expect(commandSpy).toHaveBeenCalledWith(handler, "duid1", "reset_consumable", "reset_sensor", stateId);
-		expect(updateConsumablesSpy).toHaveBeenCalledTimes(1);
-		expect(catchErrorSpy).toHaveBeenCalledWith(refreshError, "updateConsumables", "duid1");
-		expect(setResetTimeoutSpy).toHaveBeenCalledWith(stateId);
+		await context.adapter.onStateChange(stateId, { val: true, ack: false });
+		expect(sendRequest).toHaveBeenCalledWith(
+			"duid1",
+			"service.reset_consumable",
+			{ consumable: 4 },
+			expect.objectContaining({ priority: 1 })
+		);
+		expect(context.updateConsumables).not.toHaveBeenCalled();
+
+		commandResponse.resolve(["ok"]);
+		await context.commandResultHandled.promise;
+
+		expect(context.updateConsumables).toHaveBeenCalledTimes(1);
+	});
+
+	it("does not refresh consumables after a non-success reset response", async () => {
+		const commandResponse = deferred<unknown>();
+		const context = await createResetCommandContext({
+			sendRequest: vi.fn(() => commandResponse.promise)
+		});
+		const stateId = "roborock.0.Devices.duid1.resetConsumables.reset_sensor";
+
+		await context.adapter.onStateChange(stateId, { val: true, ack: false });
+		expect(context.adapter.setResetTimeout).toHaveBeenCalledWith(stateId);
+		commandResponse.resolve(["failed"]);
+		await context.commandResultHandled.promise;
+
+		expect(context.updateConsumables).not.toHaveBeenCalled();
+		expect(context.adapter.setResetTimeout).toHaveBeenCalledTimes(1);
+	});
+
+	it("does not refresh consumables when the reset request fails", async () => {
+		const commandResponse = deferred<unknown>();
+		const context = await createResetCommandContext({
+			sendRequest: vi.fn(() => commandResponse.promise)
+		});
+		const stateId = "roborock.0.Devices.duid1.resetConsumables.reset_sensor";
+
+		await context.adapter.onStateChange(stateId, { val: true, ack: false });
+		expect(context.adapter.setResetTimeout).toHaveBeenCalledWith(stateId);
+		commandResponse.reject(new Error("offline"));
+		await context.requestErrorHandled.promise;
+
+		expect(context.updateConsumables).not.toHaveBeenCalled();
+		expect(context.adapter.setResetTimeout).toHaveBeenCalledTimes(1);
+	});
+
+	it("keeps refresh failures in the existing updateConsumables error path", async () => {
+		const commandResponse = deferred<unknown>();
+		const refreshError = new Error("refresh failed");
+		const updateConsumables = vi.fn().mockRejectedValue(refreshError);
+		const context = await createResetCommandContext({
+			sendRequest: vi.fn(() => commandResponse.promise),
+			updateConsumables
+		});
+		const stateId = "roborock.0.Devices.duid1.resetConsumables.reset_sensor";
+
+		await context.adapter.onStateChange(stateId, { val: true, ack: false });
+		commandResponse.resolve(["ok"]);
+		await context.commandResultHandled.promise;
+
+		expect(context.updateConsumables).toHaveBeenCalledTimes(1);
+		expect(context.catchError).toHaveBeenCalledWith(refreshError, "updateConsumables", "duid1");
+		expect(context.adapter.setResetTimeout).toHaveBeenCalledTimes(1);
+	});
+
+	it("refreshes once after the retried reset command finally succeeds", async () => {
+		const finalResponse = deferred<unknown>();
+		const secondAttemptStarted = deferred<void>();
+		const requestManager = {
+			add: vi.fn()
+				.mockResolvedValueOnce(["retry"])
+				.mockImplementationOnce(() => {
+					secondAttemptStarted.resolve();
+					return finalResponse.promise;
+				}),
+			cancel: vi.fn()
+		};
+		const context = await createResetCommandContext({ requestManager });
+		const stateId = "roborock.0.Devices.duid1.resetConsumables.reset_sensor";
+		const action = context.adapter.onStateChange(stateId, { val: true, ack: false });
+
+		try {
+			await secondAttemptStarted.promise;
+			await vi.waitFor(() => expect(context.adapter.setResetTimeout).toHaveBeenCalledWith(stateId));
+			expect(context.updateConsumables).not.toHaveBeenCalled();
+			finalResponse.resolve(["ok"]);
+			await context.commandResultHandled.promise;
+			expect(context.updateConsumables).toHaveBeenCalledTimes(1);
+			expect(requestManager.add).toHaveBeenCalledTimes(2);
+			await action;
+		} finally {
+			finalResponse.resolve(["ok"]);
+			await action;
+		}
 	});
 
 	it("starts scene programs with the full cmd_ids payload resolved from app_get_program", async () => {

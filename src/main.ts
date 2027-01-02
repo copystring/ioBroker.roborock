@@ -1557,7 +1557,6 @@ export class Roborock extends utils.Adapter {
 		if (folder === "resetConsumables" && state.val === true) {
 			try {
 				await this.requestsHandler.command(handler, duid, "reset_consumable", command, id);
-				await handler.updateConsumables().catch((e: unknown) => this.catchError(e, "updateConsumables", duid));
 			} finally {
 				// Reset button
 				this.setResetTimeout(id);
